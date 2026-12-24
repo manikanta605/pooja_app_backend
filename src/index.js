@@ -1,9 +1,25 @@
 const fs = require('node:fs');
 const path = require('node:path');
+
+// Load local .env if present (without overwriting platform env vars like Render)
+const envPath = path.join(__dirname, '..', '.env');
+if (fs.existsSync(envPath)) {
+  for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq > 0) {
+      const k = trimmed.slice(0, eq).trim();
+      const v = trimmed.slice(eq + 1).trim();
+      if (!process.env[k]) process.env[k] = v;
+    }
+  }
+}
+
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
-const { dbPath } = require('./db');
+const { initPostgresSchema, testConnection } = require('./db.postgres');
 const authRoutes = require('./routes/auth');
 const apiRoutes = require('./routes/api');
 const storeWebRoutes = require('./routes/storeWeb');
@@ -15,8 +31,13 @@ app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors());
 app.use(express.json({ limit: '1mb' }));
 
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, db: 'sqlite', dbPath, time: new Date().toISOString() });
+app.get('/api/health', async (_req, res) => {
+  try {
+    const dbTime = await testConnection();
+    res.json({ ok: true, db: 'postgresql', dbTime, time: new Date().toISOString() });
+  } catch (err) {
+    res.status(500).json({ ok: false, db: 'postgresql', error: err.message });
+  }
 });
 
 const frontendDir = path.join(__dirname, '..', '..', 'frontend');
@@ -34,9 +55,16 @@ app.use((err, _req, res, _next) => {
 });
 
 if (require.main === module) {
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`PujaDiary API server listening on http://0.0.0.0:${PORT}`);
-  });
+  initPostgresSchema()
+    .then(() => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`PujaDiary API server (PostgreSQL) listening on http://0.0.0.0:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to initialize PostgreSQL:', err);
+      process.exit(1);
+    });
 }
 
 module.exports = app;

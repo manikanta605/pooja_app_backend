@@ -4,7 +4,9 @@ const express = require('express');
 const crypto = require('node:crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { db } = require('../db');
+const { query } = require('../db.postgres');
+
+const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 const FRONTEND_INDEX = path.join(__dirname, '..', '..', '..', 'frontend', 'index.html');
 
@@ -15,23 +17,29 @@ function signWebToken(id) {
   return jwt.sign({ wid: id }, JWT_SECRET, { expiresIn: '30d' });
 }
 
-function getWebCustomerFromReq(req) {
+async function getWebCustomerFromReq(req) {
   const h = req.headers.authorization || '';
   const tok = h.startsWith('Bearer ') ? h.slice(7) : '';
   if (!tok) return null;
   try {
     const p = jwt.verify(tok, JWT_SECRET);
     if (!p?.wid) return null;
-    return db.prepare('SELECT id, name, phone, email, address, source, created_at FROM web_customers WHERE id = ?').get(p.wid) || null;
+    const { rows } = await query(
+      'SELECT id, name, phone, email, address, source, created_at FROM web_customers WHERE id = $1',
+      [p.wid]
+    );
+    return rows[0] || null;
   } catch {
     return null;
   }
 }
 
-function loadCatalogWithPrices() {
-  const categories = db.prepare('SELECT id, en, te FROM pooja_categories ORDER BY sort_order').all();
-  const poojas = db.prepare('SELECT id, category, en, te FROM pooja_catalog ORDER BY sort_order').all();
-  const allItems = db.prepare('SELECT id, pooja_id, item, qty, te, price, available FROM pooja_catalog_items ORDER BY id').all();
+async function loadCatalogWithPrices() {
+  const [{ rows: categories }, { rows: poojas }, { rows: allItems }] = await Promise.all([
+    query('SELECT id, en, te FROM pooja_categories ORDER BY sort_order'),
+    query('SELECT id, category, en, te FROM pooja_catalog ORDER BY sort_order'),
+    query('SELECT id, pooja_id, item, qty, te, price, available FROM pooja_catalog_items ORDER BY id'),
+  ]);
   const byPooja = new Map();
   const priceIndex = new Map();
   for (const it of allItems) {
@@ -57,24 +65,28 @@ function enrichItemsWithPrice(items, priceIndex) {
   });
 }
 
-function loadSharePayload(token) {
-  const { priceIndex } = loadCatalogWithPrices();
-  const b = db
-    .prepare(
-      `SELECT b.id, b.user_id, b.type, b.date, b.time, b.addr, b.items_json,
-              c.name AS customer_name, c.phone AS customer_phone,
-              u.name AS priest_name
-       FROM bookings b
-       LEFT JOIN customers c ON c.id = b.cid
-       LEFT JOIN users u ON u.id = b.user_id
-       WHERE b.share_token = ?`
-    )
-    .get(token);
+async function loadSharePayload(token) {
+  const { priceIndex } = await loadCatalogWithPrices();
+  const { rows: bRows } = await query(
+    `SELECT b.id, b.user_id, b.type, b.date, b.time, b.addr, b.items_json,
+            c.name AS customer_name, c.phone AS customer_phone,
+            u.name AS priest_name
+     FROM bookings b
+     LEFT JOIN customers c ON c.id = b.cid
+     LEFT JOIN users u ON u.id = b.user_id
+     WHERE b.share_token = $1`,
+    [token]
+  );
+  const b = bRows[0];
 
   if (b) {
     let items = [];
     try { items = JSON.parse(b.items_json || '[]'); } catch {}
-    const order = db.prepare('SELECT id, status, total_amount AS totalAmount, created_at AS createdAt FROM store_orders WHERE token = ? ORDER BY id DESC LIMIT 1').get(token);
+    const { rows: oRows } = await query(
+      'SELECT id, status, total_amount AS "totalAmount", created_at AS "createdAt" FROM store_orders WHERE token = $1 ORDER BY id DESC LIMIT 1',
+      [token]
+    );
+    const order = oRows[0];
     return {
       token,
       userId: b.user_id,
@@ -91,19 +103,23 @@ function loadSharePayload(token) {
     };
   }
 
-  const s = db
-    .prepare(
-      `SELECT s.token, s.user_id, s.pooja_type, s.items_json, u.name AS priest_name
-       FROM shared_lists s
-       LEFT JOIN users u ON u.id = s.user_id
-       WHERE s.token = ?`
-    )
-    .get(token);
+  const { rows: sRows } = await query(
+    `SELECT s.token, s.user_id, s.pooja_type, s.items_json, u.name AS priest_name
+     FROM shared_lists s
+     LEFT JOIN users u ON u.id = s.user_id
+     WHERE s.token = $1`,
+    [token]
+  );
+  const s = sRows[0];
 
   if (!s) return null;
   let items = [];
   try { items = JSON.parse(s.items_json || '[]'); } catch {}
-  const order = db.prepare('SELECT id, status, total_amount AS totalAmount, created_at AS createdAt FROM store_orders WHERE token = ? ORDER BY id DESC LIMIT 1').get(token);
+  const { rows: oRows } = await query(
+    'SELECT id, status, total_amount AS "totalAmount", created_at AS "createdAt" FROM store_orders WHERE token = $1 ORDER BY id DESC LIMIT 1',
+    [token]
+  );
+  const order = oRows[0];
   return {
     token,
     userId: s.user_id,
@@ -121,7 +137,7 @@ function loadSharePayload(token) {
 }
 
 /* Public Web Customer Auth (separate web_customers table with source tracking) */
-router.post('/api/web/register', async (req, res) => {
+router.post('/api/web/register', asyncHandler(async (req, res) => {
   const name = String(req.body?.name || '').trim();
   const phone = String(req.body?.phone || '').replace(/\D/g, '');
   const email = String(req.body?.email || '').trim().toLowerCase();
@@ -132,50 +148,59 @@ router.post('/api/web/register', async (req, res) => {
   if (name.length < 2 || !/^[6-9]\d{9}$/.test(phone) || password.length < 6) {
     return res.status(400).json({ error: 'Enter valid name, 10-digit mobile, and password (6+ chars).' });
   }
-  const dup = db.prepare('SELECT id FROM web_customers WHERE phone = ?').get(phone);
-  if (dup) return res.status(409).json({ error: 'Mobile number already registered. Please log in.' });
+  const { rows: dupRows } = await query('SELECT id FROM web_customers WHERE phone = $1', [phone]);
+  if (dupRows[0]) return res.status(409).json({ error: 'Mobile number already registered. Please log in.' });
 
   const hash = await bcrypt.hash(password, 10);
-  const info = db
-    .prepare('INSERT INTO web_customers (name, phone, email, password_hash, address, source) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(name, phone, email, hash, address, source);
-  const id = Number(info.lastInsertRowid);
-  const customer = db.prepare('SELECT id, name, phone, email, address, source, created_at FROM web_customers WHERE id = ?').get(id);
-  res.status(201).json({ ok: true, token: signWebToken(id), customer });
-});
+  const { rows: insRows } = await query(
+    'INSERT INTO web_customers (name, phone, email, password_hash, address, source) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id',
+    [name, phone, email, hash, address, source]
+  );
+  const id = Number(insRows[0].id);
+  const { rows: custRows } = await query(
+    'SELECT id, name, phone, email, address, source, created_at FROM web_customers WHERE id = $1',
+    [id]
+  );
+  res.status(201).json({ ok: true, token: signWebToken(id), customer: custRows[0] });
+}));
 
-router.post('/api/web/login', async (req, res) => {
+router.post('/api/web/login', asyncHandler(async (req, res) => {
   const identifier = String(req.body?.identifier || '').trim().toLowerCase();
   const phoneDigits = identifier.replace(/\D/g, '');
   const password = String(req.body?.password || '');
-  const row = db.prepare('SELECT * FROM web_customers WHERE phone = ? OR email = ?').get(phoneDigits || identifier, identifier);
+  const { rows } = await query('SELECT * FROM web_customers WHERE phone = $1 OR email = $2', [
+    phoneDigits || identifier,
+    identifier,
+  ]);
+  const row = rows[0];
   if (!row || !(await bcrypt.compare(password, row.password_hash))) {
     return res.status(401).json({ error: 'Invalid mobile/email or password' });
   }
   const { password_hash, ...customer } = row;
   res.json({ ok: true, token: signWebToken(row.id), customer });
-});
+}));
 
-router.get('/api/web/me', (req, res) => {
-  const customer = getWebCustomerFromReq(req);
+router.get('/api/web/me', asyncHandler(async (req, res) => {
+  const customer = await getWebCustomerFromReq(req);
   if (!customer) return res.status(401).json({ error: 'Not logged in' });
-  const orders = db
-    .prepare('SELECT id, token, pooja_type AS poojaType, total_amount AS totalAmount, status, source, created_at AS createdAt FROM store_orders WHERE web_customer_id = ? OR phone = ? ORDER BY id DESC')
-    .all(customer.id, customer.phone);
+  const { rows: orders } = await query(
+    'SELECT id, token, pooja_type AS "poojaType", total_amount AS "totalAmount", status, source, created_at AS "createdAt" FROM store_orders WHERE web_customer_id = $1 OR phone = $2 ORDER BY id DESC',
+    [customer.id, customer.phone]
+  );
   res.json({ customer, orders });
-});
+}));
 
-router.get('/api/web/catalog', (_req, res) => {
-  const { categories, catalog } = loadCatalogWithPrices();
+router.get('/api/web/catalog', asyncHandler(async (_req, res) => {
+  const { categories, catalog } = await loadCatalogWithPrices();
   res.json({ categories, catalog });
-});
+}));
 
-router.get('/api/public/store/:token', (req, res) => {
-  const payload = loadSharePayload(String(req.params.token || '').trim());
+router.get('/api/public/store/:token', asyncHandler(async (req, res) => {
+  const payload = await loadSharePayload(String(req.params.token || '').trim());
   if (!payload) return res.status(404).json({ error: 'Samagri list not found' });
   const { userId, ...pub } = payload;
   res.json(pub);
-});
+}));
 
 function buildMissingWhatsAppUrl(phone, customerName, poojaType, missingItems, orderId) {
   const digits = String(phone || '').replace(/\D/g, '');
@@ -191,12 +216,12 @@ function buildMissingWhatsAppUrl(phone, customerName, poojaType, missingItems, o
   return `https://wa.me/${waPhone}?text=${encodeURIComponent(msg)}`;
 }
 
-router.post('/api/public/store/:token/order', (req, res) => {
+router.post('/api/public/store/:token/order', asyncHandler(async (req, res) => {
   const tok = String(req.params.token || '').trim();
-  const payload = tok === 'direct' ? null : loadSharePayload(tok);
+  const payload = tok === 'direct' ? null : await loadSharePayload(tok);
   if (tok !== 'direct' && !payload) return res.status(404).json({ error: 'Samagri list not found' });
 
-  const webCust = getWebCustomerFromReq(req);
+  const webCust = await getWebCustomerFromReq(req);
   const customerName = String(req.body?.customerName || webCust?.name || '').trim();
   const phone = String(req.body?.phone || webCust?.phone || '').replace(/\D/g, '');
   const address = String(req.body?.address || webCust?.address || '').trim();
@@ -215,12 +240,10 @@ router.post('/api/public/store/:token/order', (req, res) => {
   }
 
   const orderToken = tok === 'direct' ? crypto.randomBytes(6).toString('hex') : tok;
-  const info = db
-    .prepare(
-      `INSERT INTO store_orders (token, user_id, web_customer_id, booking_id, customer_name, phone, address, pooja_type, items_json, missing_items_json, total_amount, source, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
+  const { rows } = await query(
+    `INSERT INTO store_orders (token, user_id, web_customer_id, booking_id, customer_name, phone, address, pooja_type, items_json, missing_items_json, total_amount, source, notes)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`,
+    [
       orderToken,
       payload?.userId || null,
       webCust?.id || null,
@@ -233,16 +256,17 @@ router.post('/api/public/store/:token/order', (req, res) => {
       JSON.stringify(missingItems),
       totalAmount,
       source,
-      notes
-    );
+      notes,
+    ]
+  );
 
-  const orderId = Number(info.lastInsertRowid);
+  const orderId = Number(rows[0].id);
   const whatsappMissingUrl = buildMissingWhatsAppUrl(phone, customerName, poojaType, missingItems, orderId);
   res.status(201).json({ ok: true, orderId, status: 'pending', totalAmount, missingItems, whatsappMissingUrl });
-});
+}));
 
-function renderWebsiteHtml(sharedPayload) {
-  const { categories, catalog } = loadCatalogWithPrices();
+async function renderWebsiteHtml(sharedPayload) {
+  const { categories, catalog } = await loadCatalogWithPrices();
   const bootJson = JSON.stringify({
     categories,
     catalog,
@@ -587,24 +611,24 @@ function renderWebsiteHtml(sharedPayload) {
 </html>`;
 }
 
-router.get('/', (_req, res) => {
+router.get('/', asyncHandler(async (_req, res) => {
   if (fs.existsSync(FRONTEND_INDEX)) return res.sendFile(FRONTEND_INDEX);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.send(renderWebsiteHtml(null));
-});
+  res.send(await renderWebsiteHtml(null));
+}));
 
-router.get('/store', (_req, res) => {
+router.get('/store', asyncHandler(async (_req, res) => {
   if (fs.existsSync(FRONTEND_INDEX)) return res.sendFile(FRONTEND_INDEX);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.send(renderWebsiteHtml(null));
-});
+  res.send(await renderWebsiteHtml(null));
+}));
 
-router.get('/store/:token', (req, res) => {
-  const payload = loadSharePayload(String(req.params.token || '').trim());
+router.get('/store/:token', asyncHandler(async (req, res) => {
+  const payload = await loadSharePayload(String(req.params.token || '').trim());
   if (!payload) return res.status(404).send('<h2>Samagri list not found or expired.</h2>');
   if (fs.existsSync(FRONTEND_INDEX)) return res.sendFile(FRONTEND_INDEX);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.send(renderWebsiteHtml(payload));
-});
+  res.send(await renderWebsiteHtml(payload));
+}));
 
 module.exports = router;
