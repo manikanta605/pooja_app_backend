@@ -1,8 +1,12 @@
+const fs = require('node:fs');
+const path = require('node:path');
 const express = require('express');
 const crypto = require('node:crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { db } = require('../db');
+
+const FRONTEND_INDEX = path.join(__dirname, '..', '..', '..', 'frontend', 'index.html');
 
 const router = express.Router();
 const JWT_SECRET = process.env.JWT_SECRET || 'pujadiary-dev-secret-change-in-prod';
@@ -584,11 +588,13 @@ function renderWebsiteHtml(sharedPayload) {
 }
 
 router.get('/', (_req, res) => {
+  if (fs.existsSync(FRONTEND_INDEX)) return res.sendFile(FRONTEND_INDEX);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(renderWebsiteHtml(null));
 });
 
 router.get('/store', (_req, res) => {
+  if (fs.existsSync(FRONTEND_INDEX)) return res.sendFile(FRONTEND_INDEX);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(renderWebsiteHtml(null));
 });
@@ -596,6 +602,7 @@ router.get('/store', (_req, res) => {
 router.get('/store/:token', (req, res) => {
   const payload = loadSharePayload(String(req.params.token || '').trim());
   if (!payload) return res.status(404).send('<h2>Samagri list not found or expired.</h2>');
+  if (fs.existsSync(FRONTEND_INDEX)) return res.sendFile(FRONTEND_INDEX);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(renderWebsiteHtml(payload));
 });

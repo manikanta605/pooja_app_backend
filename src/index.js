@@ -1,3 +1,5 @@
+const fs = require('node:fs');
+const path = require('node:path');
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -16,6 +18,11 @@ app.use(express.json({ limit: '1mb' }));
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, db: 'sqlite', dbPath, time: new Date().toISOString() });
 });
+
+const frontendDir = path.join(__dirname, '..', '..', 'frontend');
+if (fs.existsSync(frontendDir)) {
+  app.use(express.static(frontendDir));
+}
 
 app.use('/', storeWebRoutes);
 app.use('/api/auth', authRoutes);

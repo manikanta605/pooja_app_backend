@@ -125,10 +125,12 @@ router.post('/register', async (req, res) => {
   }
 
   const passwordHash = await bcrypt.hash(password, 10);
+  const trialExpires = new Date();
+  trialExpires.setDate(trialExpires.getDate() + 30);
   const userId = runTx(() => {
     const info = db
-      .prepare('INSERT INTO users (phone, email, username, password_hash, name) VALUES (?, ?, ?, ?, ?)')
-      .run(phone, email, username, passwordHash, name);
+      .prepare('INSERT INTO users (phone, email, username, password_hash, name, sub_active, sub_plan, sub_expires_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)')
+      .run(phone, email, username, passwordHash, name, 'trial_1m', trialExpires.toISOString());
     const uid = Number(info.lastInsertRowid);
     const insType = db.prepare('INSERT INTO puja_types (user_id, name) VALUES (?, ?)');
     for (const tp of DEFAULT_PUJA_TYPES) insType.run(uid, tp);

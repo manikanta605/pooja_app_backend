@@ -19,9 +19,14 @@ function getSubInfo(user) {
     Boolean(user?.sub_active) &&
     Boolean(user?.sub_expires_at) &&
     new Date(user.sub_expires_at).getTime() > Date.now();
+  const plan = user?.sub_plan || 'yearly_1299';
+  const isTrial = active && plan === 'trial_1m';
+  const isPaid = active && plan !== 'trial_1m';
   return {
     active,
-    plan: user?.sub_plan || 'yearly_1299',
+    isTrial,
+    isPaid,
+    plan,
     price: YEARLY_PRICE,
     expiresAt: user?.sub_expires_at || '',
   };
@@ -29,9 +34,20 @@ function getSubInfo(user) {
 
 function requireSubscription(req, res, next) {
   const user = db.prepare('SELECT sub_active, sub_plan, sub_expires_at FROM users WHERE id = ?').get(req.userId);
-  if (!getSubInfo(user).active) {
+  if (!getSubInfo(user).isPaid) {
     return res.status(403).json({
       error: 'Yearly ₹1,299 subscription required',
+      code: 'SUBSCRIPTION_REQUIRED',
+    });
+  }
+  next();
+}
+
+function requireTrialOrPaid(req, res, next) {
+  const user = db.prepare('SELECT sub_active, sub_plan, sub_expires_at FROM users WHERE id = ?').get(req.userId);
+  if (!getSubInfo(user).active) {
+    return res.status(403).json({
+      error: 'Trial expired. Yearly ₹1,299 subscription required',
       code: 'SUBSCRIPTION_REQUIRED',
     });
   }
@@ -79,8 +95,16 @@ router.post('/catalog/items', requireSubscription, (req, res) => {
 
 router.get('/bootstrap', (req, res) => {
   const uid = req.userId;
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
+  let user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
   if (!user) return res.status(404).json({ error: 'User not found' });
+
+  if (!user.sub_expires_at && !user.sub_active) {
+    const trialExpires = new Date();
+    trialExpires.setDate(trialExpires.getDate() + 30);
+    db.prepare('UPDATE users SET sub_active = 1, sub_plan = ?, sub_expires_at = ? WHERE id = ?')
+      .run('trial_1m', trialExpires.toISOString(), uid);
+    user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
+  }
 
   const types = db.prepare('SELECT name FROM puja_types WHERE user_id = ? ORDER BY id').all(uid).map((r) => r.name);
   const customers = db.prepare('SELECT id, name, phone, gotram, addr, family, notes FROM customers WHERE user_id = ? ORDER BY id DESC').all(uid);
@@ -170,7 +194,7 @@ router.post('/subscription/activate', (req, res) => {
 });
 
 /* Puja Types */
-router.post('/types', requireSubscription, (req, res) => {
+router.post('/types', requireTrialOrPaid, (req, res) => {
   const name = String(req.body?.name || '').trim();
   if (name.length < 2) return res.status(400).json({ error: 'Invalid puja type' });
   db.prepare('INSERT OR IGNORE INTO puja_types (user_id, name) VALUES (?, ?)').run(req.userId, name);
@@ -183,7 +207,7 @@ router.delete('/types/:name', (req, res) => {
 });
 
 /* Customers */
-router.post('/customers', requireSubscription, (req, res) => {
+router.post('/customers', requireTrialOrPaid, (req, res) => {
   const name = String(req.body?.name || '').trim();
   const phone = String(req.body?.phone || '').trim();
   const gotram = String(req.body?.gotram || '-').trim() || '-';
@@ -200,7 +224,7 @@ router.post('/customers', requireSubscription, (req, res) => {
   res.status(201).json({ id: Number(info.lastInsertRowid), name, phone, gotram, addr, family, notes });
 });
 
-router.put('/customers/:id', requireSubscription, (req, res) => {
+router.put('/customers/:id', requireTrialOrPaid, (req, res) => {
   const id = Number(req.params.id);
   const name = String(req.body?.name || '').trim();
   const phone = String(req.body?.phone || '').trim();
@@ -225,7 +249,7 @@ router.delete('/customers/:id', (req, res) => {
 });
 
 /* Bookings */
-router.post('/bookings', requireSubscription, (req, res) => {
+router.post('/bookings', requireTrialOrPaid, (req, res) => {
   const uid = req.userId;
   const { cid, newCustomer, type, date, time, addr, total, adv = 0, notes = '', items = [] } = req.body || {};
   const safeItems = Array.isArray(items) ? items : [];
@@ -281,7 +305,7 @@ router.post('/bookings', requireSubscription, (req, res) => {
   res.status(201).json(result);
 });
 
-router.put('/bookings/:id', requireSubscription, (req, res) => {
+router.put('/bookings/:id', requireTrialOrPaid, (req, res) => {
   const id = Number(req.params.id);
   const { cid, type, date, time, addr, total, adv = 0, notes = '', items } = req.body || {};
   if (!type || !/^\d{4}-\d{2}-\d{2}$/.test(String(date)) || !/^\d{2}:\d{2}$/.test(String(time)) || !(Number(total) > 0) || Number(adv) > Number(total)) {
