@@ -112,6 +112,27 @@ router.post('/catalog/items', requireSubscription, asyncHandler(async (req, res)
   });
 }));
 
+router.put('/catalog/items/:id', requireSubscription, asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const qty = String(req.body?.qty || '').trim();
+  const item = req.body?.item !== undefined ? String(req.body.item).trim() : undefined;
+  const te = req.body?.te !== undefined ? String(req.body.te).trim() : undefined;
+  if (!id || !qty) {
+    return res.status(400).json({ error: 'Item id and quantity required' });
+  }
+  const { rows } = await query(
+    `UPDATE pooja_catalog_items
+     SET qty = $1,
+         item = COALESCE(NULLIF($2, ''), item),
+         te = COALESCE(NULLIF($3, ''), te)
+     WHERE id = $4
+     RETURNING id, pooja_id AS "poojaId", item, te, qty`,
+    [qty, item ?? '', te ?? '', id]
+  );
+  if (!rows[0]) return res.status(404).json({ error: 'Catalog item not found' });
+  res.json({ ok: true, item: rows[0] });
+}));
+
 router.get('/bootstrap', asyncHandler(async (req, res) => {
   const uid = req.userId;
   const { rows: userRows } = await query('SELECT * FROM users WHERE id = $1', [uid]);
@@ -580,6 +601,23 @@ router.put('/samagri/checks', asyncHandler(async (req, res) => {
 router.delete('/samagri/:id', asyncHandler(async (req, res) => {
   await query('DELETE FROM samagri WHERE id = $1 AND user_id = $2', [Number(req.params.id), req.userId]);
   res.json({ ok: true });
+}));
+
+router.put('/samagri/:id', requireSubscription, asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const qty = String(req.body?.qty || '').trim();
+  const name = req.body?.name !== undefined ? String(req.body.name).trim() : undefined;
+  if (!id || !qty) return res.status(400).json({ error: 'Valid id and quantity required' });
+  const { rows } = await query(
+    `UPDATE samagri
+     SET qty = $1,
+         name = COALESCE(NULLIF($2, ''), name)
+     WHERE id = $3 AND user_id = $4
+     RETURNING id, puja, name, qty, done`,
+    [qty, name ?? '', id, req.userId]
+  );
+  if (!rows[0]) return res.status(404).json({ error: 'Item not found' });
+  res.json({ ...rows[0], done: Boolean(rows[0].done) });
 }));
 
 /* Payments */
