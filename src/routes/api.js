@@ -2,6 +2,7 @@ const express = require('express');
 const crypto = require('node:crypto');
 const { query, runTx } = require('../db.postgres');
 const { authRequired } = require('../middleware/auth');
+const { extractSamagriFromImage } = require('../reducto');
 
 const router = express.Router();
 router.use(authRequired);
@@ -95,11 +96,34 @@ router.get('/catalog', asyncHandler(async (_req, res) => {
   res.json(await loadCatalogFromDb());
 }));
 
+async function insertMissingCatalogItems(poojaId, items) {
+  const { rows: existingRows } = await query(
+    'SELECT LOWER(item) AS k FROM pooja_catalog_items WHERE pooja_id = $1',
+    [poojaId]
+  );
+  const existing = new Set(existingRows.map((r) => r.k));
+  const added = [];
+  for (const it of items) {
+    const item = String(it.item || '').trim();
+    const te = String(it.te || item).trim() || item;
+    const qty = String(it.qty || '1').trim() || '1';
+    if (!item || existing.has(item.toLowerCase())) continue;
+    existing.add(item.toLowerCase());
+    const { rows } = await query(
+      'INSERT INTO pooja_catalog_items (pooja_id, item, qty, te) VALUES ($1, $2, $3, $4) RETURNING id',
+      [poojaId, item, qty, te]
+    );
+    added.push({ id: Number(rows[0].id), item, qty, te, imageData: '' });
+  }
+  return added;
+}
+
 router.post('/catalog/poojas', requireTrialOrPaid, asyncHandler(async (req, res) => {
   const category = String(req.body?.category || 'Vratham').trim() || 'Vratham';
   const en = String(req.body?.en || '').trim();
   const te = String(req.body?.te || en).trim() || en;
   const imageData = String(req.body?.imageData || '');
+  const autoExtract = Boolean(req.body?.autoExtract && imageData);
   if (en.length < 2) {
     return res.status(400).json({ error: 'Pooja name required' });
   }
@@ -108,9 +132,43 @@ router.post('/catalog/poojas', requireTrialOrPaid, asyncHandler(async (req, res)
     'INSERT INTO pooja_catalog (id, category, en, te, sort_order, image_data) VALUES ($1, $2, $3, $4, 999, $5)',
     [id, category, en, te, imageData]
   );
+
+  let extractedItems = [];
+  let extractWarning = '';
+  if (autoExtract) {
+    try {
+      const ext = await extractSamagriFromImage(imageData);
+      extractedItems = await insertMissingCatalogItems(id, ext.items);
+    } catch (e) {
+      extractWarning = e.message || 'Extraction skipped';
+    }
+  }
+
   res.status(201).json({
     ok: true,
-    pooja: { id, category, en, te, imageData, items: [] },
+    pooja: { id, category, en, te, imageData, items: extractedItems },
+    extractedCount: extractedItems.length,
+    ...(extractWarning ? { extractWarning } : {}),
+  });
+}));
+
+router.post('/catalog/extract-samagri', requireTrialOrPaid, asyncHandler(async (req, res) => {
+  const poojaId = String(req.body?.poojaId || '').trim();
+  const imageData = String(req.body?.imageData || '');
+  if (!poojaId || !imageData) {
+    return res.status(400).json({ error: 'Pooja ID and image are required' });
+  }
+  const { rows: exists } = await query('SELECT id FROM pooja_catalog WHERE id = $1', [poojaId]);
+  if (!exists[0]) return res.status(404).json({ error: 'Pooja not found' });
+
+  const ext = await extractSamagriFromImage(imageData);
+  const addedItems = await insertMissingCatalogItems(poojaId, ext.items);
+  res.status(201).json({
+    ok: true,
+    poojaId,
+    totalExtracted: ext.items.length,
+    addedItems,
+    extracted: ext,
   });
 }));
 
