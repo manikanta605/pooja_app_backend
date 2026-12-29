@@ -62,6 +62,8 @@ async function initPostgresSchema() {
   await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_code TEXT UNIQUE');
   await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by INTEGER REFERENCES users(id) ON DELETE SET NULL');
   await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet_balance DOUBLE PRECISION NOT NULL DEFAULT 0');
+  await pool.query("ALTER TABLE pooja_catalog ADD COLUMN IF NOT EXISTS image_data TEXT DEFAULT ''");
+  await pool.query("ALTER TABLE pooja_catalog_items ADD COLUMN IF NOT EXISTS image_data TEXT DEFAULT ''");
 
   const { rows } = await pool.query('SELECT COUNT(*)::int AS cnt FROM pooja_catalog');
   if ((rows[0]?.cnt || 0) === 0) {

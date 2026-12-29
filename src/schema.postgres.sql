@@ -155,7 +155,8 @@ CREATE TABLE IF NOT EXISTS pooja_catalog (
   category TEXT NOT NULL REFERENCES pooja_categories(id) ON DELETE CASCADE,
   en TEXT NOT NULL,
   te TEXT NOT NULL,
-  sort_order INTEGER NOT NULL DEFAULT 0
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  image_data TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS pooja_catalog_items (
@@ -165,7 +166,8 @@ CREATE TABLE IF NOT EXISTS pooja_catalog_items (
   qty TEXT NOT NULL,
   te TEXT NOT NULL,
   price DOUBLE PRECISION NOT NULL DEFAULT 30,
-  available INTEGER NOT NULL DEFAULT 1
+  available INTEGER NOT NULL DEFAULT 1,
+  image_data TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS web_customers (

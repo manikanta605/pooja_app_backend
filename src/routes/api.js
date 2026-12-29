@@ -66,9 +66,9 @@ async function requireTrialOrPaid(req, res, next) {
 
 async function loadCatalogFromDb() {
   const { rows: categories } = await query('SELECT id, en, te FROM pooja_categories ORDER BY sort_order');
-  const { rows: poojas } = await query('SELECT id, category, en, te FROM pooja_catalog ORDER BY sort_order');
+  const { rows: poojas } = await query('SELECT id, category, en, te, image_data FROM pooja_catalog ORDER BY sort_order');
   const { rows: allItems } = await query(
-    'SELECT id, pooja_id, item, qty, te, price, available FROM pooja_catalog_items ORDER BY id'
+    'SELECT id, pooja_id, item, qty, te, price, available, image_data FROM pooja_catalog_items ORDER BY id'
   );
   const byPooja = new Map();
   for (const it of allItems) {
@@ -80,9 +80,14 @@ async function loadCatalogFromDb() {
       te: it.te,
       price: it.price ?? 40,
       available: Boolean(it.available ?? 1),
+      imageData: it.image_data || '',
     });
   }
-  const catalog = poojas.map((p) => ({ ...p, items: byPooja.get(p.id) || [] }));
+  const catalog = poojas.map((p) => ({
+    ...p,
+    imageData: p.image_data || '',
+    items: byPooja.get(p.id) || [],
+  }));
   return { categories, catalog };
 }
 
@@ -90,11 +95,31 @@ router.get('/catalog', asyncHandler(async (_req, res) => {
   res.json(await loadCatalogFromDb());
 }));
 
+router.post('/catalog/poojas', requireTrialOrPaid, asyncHandler(async (req, res) => {
+  const category = String(req.body?.category || 'Vratham').trim() || 'Vratham';
+  const en = String(req.body?.en || '').trim();
+  const te = String(req.body?.te || en).trim() || en;
+  const imageData = String(req.body?.imageData || '');
+  if (en.length < 2) {
+    return res.status(400).json({ error: 'Pooja name required' });
+  }
+  const id = `custom-${Date.now()}`;
+  await query(
+    'INSERT INTO pooja_catalog (id, category, en, te, sort_order, image_data) VALUES ($1, $2, $3, $4, 999, $5)',
+    [id, category, en, te, imageData]
+  );
+  res.status(201).json({
+    ok: true,
+    pooja: { id, category, en, te, imageData, items: [] },
+  });
+}));
+
 router.post('/catalog/items', requireSubscription, asyncHandler(async (req, res) => {
   const poojaId = String(req.body?.poojaId || '').trim();
   const item = String(req.body?.item || '').trim();
   const te = String(req.body?.te || item).trim() || item;
   const qty = String(req.body?.qty || '1').trim() || '1';
+  const imageData = String(req.body?.imageData || '');
   if (!poojaId || !item) {
     return res.status(400).json({ error: 'Pooja and item name required' });
   }
@@ -102,13 +127,13 @@ router.post('/catalog/items', requireSubscription, asyncHandler(async (req, res)
   if (!exists[0]) return res.status(404).json({ error: 'Pooja not found' });
 
   const { rows } = await query(
-    'INSERT INTO pooja_catalog_items (pooja_id, item, qty, te) VALUES ($1, $2, $3, $4) RETURNING id',
-    [poojaId, item, qty, te]
+    'INSERT INTO pooja_catalog_items (pooja_id, item, qty, te, image_data) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+    [poojaId, item, qty, te, imageData]
   );
   res.status(201).json({
     ok: true,
     poojaId,
-    item: { id: Number(rows[0].id), item, qty, te },
+    item: { id: Number(rows[0].id), item, qty, te, imageData },
   });
 }));
 
@@ -117,6 +142,7 @@ router.put('/catalog/items/:id', requireSubscription, asyncHandler(async (req, r
   const qty = String(req.body?.qty || '').trim();
   const item = req.body?.item !== undefined ? String(req.body.item).trim() : undefined;
   const te = req.body?.te !== undefined ? String(req.body.te).trim() : undefined;
+  const imageData = req.body?.imageData !== undefined ? String(req.body.imageData) : undefined;
   if (!id || !qty) {
     return res.status(400).json({ error: 'Item id and quantity required' });
   }
@@ -124,10 +150,11 @@ router.put('/catalog/items/:id', requireSubscription, asyncHandler(async (req, r
     `UPDATE pooja_catalog_items
      SET qty = $1,
          item = COALESCE(NULLIF($2, ''), item),
-         te = COALESCE(NULLIF($3, ''), te)
-     WHERE id = $4
-     RETURNING id, pooja_id AS "poojaId", item, te, qty`,
-    [qty, item ?? '', te ?? '', id]
+         te = COALESCE(NULLIF($3, ''), te),
+         image_data = COALESCE($4, image_data)
+     WHERE id = $5
+     RETURNING id, pooja_id AS "poojaId", item, te, qty, image_data AS "imageData"`,
+    [qty, item ?? '', te ?? '', imageData ?? null, id]
   );
   if (!rows[0]) return res.status(404).json({ error: 'Catalog item not found' });
   res.json({ ok: true, item: rows[0] });
