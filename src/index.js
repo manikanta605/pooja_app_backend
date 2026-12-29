@@ -40,6 +40,11 @@ app.get('/api/health', async (_req, res) => {
   }
 });
 
+const angularStoreDir = path.join(__dirname, '..', 'public', 'store');
+if (fs.existsSync(angularStoreDir)) {
+  app.use('/store', express.static(angularStoreDir));
+}
+
 const frontendDir = path.join(__dirname, '..', '..', 'frontend');
 if (fs.existsSync(frontendDir)) {
   app.use(express.static(frontendDir));

@@ -64,6 +64,11 @@ async function initPostgresSchema() {
   await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet_balance DOUBLE PRECISION NOT NULL DEFAULT 0');
   await pool.query("ALTER TABLE pooja_catalog ADD COLUMN IF NOT EXISTS image_data TEXT DEFAULT ''");
   await pool.query("ALTER TABLE pooja_catalog_items ADD COLUMN IF NOT EXISTS image_data TEXT DEFAULT ''");
+  await pool.query("ALTER TABLE store_orders ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'pending'");
+  await pool.query("ALTER TABLE store_orders ADD COLUMN IF NOT EXISTS payment_mode TEXT DEFAULT 'UPI'");
+  await pool.query("ALTER TABLE store_orders ADD COLUMN IF NOT EXISTS payment_id TEXT DEFAULT ''");
+  await pool.query("ALTER TABLE store_orders ADD COLUMN IF NOT EXISTS delivery_lat TEXT DEFAULT ''");
+  await pool.query("ALTER TABLE store_orders ADD COLUMN IF NOT EXISTS delivery_lng TEXT DEFAULT ''");
 
   const { rows } = await pool.query('SELECT COUNT(*)::int AS cnt FROM pooja_catalog');
   if ((rows[0]?.cnt || 0) === 0) {

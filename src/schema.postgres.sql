@@ -212,5 +212,10 @@ CREATE TABLE IF NOT EXISTS store_orders (
   source TEXT NOT NULL DEFAULT 'ayyagaru_link',
   notes TEXT DEFAULT '',
   status TEXT NOT NULL DEFAULT 'pending',
+  payment_status TEXT NOT NULL DEFAULT 'pending',
+  payment_mode TEXT DEFAULT 'UPI',
+  payment_id TEXT DEFAULT '',
+  delivery_lat TEXT DEFAULT '',
+  delivery_lng TEXT DEFAULT '',
   created_at TIMESTAMPTZ DEFAULT NOW()
 );

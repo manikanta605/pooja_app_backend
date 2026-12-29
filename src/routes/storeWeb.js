@@ -5,10 +5,12 @@ const crypto = require('node:crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { query } = require('../db.postgres');
+const { sendWhatsAppOtp } = require('../whatsapp');
 
 const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 const FRONTEND_INDEX = path.join(__dirname, '..', '..', '..', 'frontend', 'index.html');
+const ANGULAR_STORE_INDEX = path.join(__dirname, '..', '..', 'public', 'store', 'index.html');
 
 const router = express.Router();
 const JWT_SECRET = process.env.JWT_SECRET || 'pujadiary-dev-secret-change-in-prod';
@@ -136,7 +138,69 @@ async function loadSharePayload(token) {
   };
 }
 
-/* Public Web Customer Auth (separate web_customers table with source tracking) */
+/* Public Web Customer Auth (Mobile + OTP & Password, separate web_customers table) */
+router.post('/api/web/send-otp', asyncHandler(async (req, res) => {
+  const phone = String(req.body?.phone || '').replace(/\D/g, '');
+  if (!/^[6-9]\d{9}$/.test(phone)) {
+    return res.status(400).json({ error: 'Enter a valid 10-digit mobile number' });
+  }
+  const code = String(crypto.randomInt(100000, 999999));
+  const expiresAt = Date.now() + 5 * 60 * 1000;
+  await query(
+    `INSERT INTO otps (phone, code, expires_at) VALUES ($1, $2, $3)
+     ON CONFLICT (phone) DO UPDATE SET code = EXCLUDED.code, expires_at = EXCLUDED.expires_at`,
+    [phone, code, expiresAt]
+  );
+  const { sent, provider } = await sendWhatsAppOtp(phone, code);
+  const { rows } = await query('SELECT id, name, address FROM web_customers WHERE phone = $1', [phone]);
+  const allowDevOtp = process.env.ALLOW_DEV_OTP !== 'false';
+  res.json({
+    ok: true,
+    exists: Boolean(rows[0]),
+    customer: rows[0] || null,
+    whatsappSent: sent,
+    provider,
+    ...(!sent && allowDevOtp ? { devOtp: code } : {}),
+  });
+}));
+
+router.post('/api/web/verify-otp', asyncHandler(async (req, res) => {
+  const phone = String(req.body?.phone || '').replace(/\D/g, '');
+  const otp = String(req.body?.otp || '').trim();
+  const name = String(req.body?.name || '').trim();
+  const address = String(req.body?.address || '').trim();
+  const source = req.body?.source === 'ayyagaru_link' ? 'ayyagaru_link' : 'direct';
+
+  const { rows: otpRows } = await query('SELECT code, expires_at FROM otps WHERE phone = $1', [phone]);
+  const row = otpRows[0];
+  if (!row || row.code !== otp || Number(row.expires_at) < Date.now()) {
+    return res.status(400).json({ error: 'Incorrect or expired OTP' });
+  }
+
+  let { rows: custRows } = await query(
+    'SELECT id, name, phone, email, address, source, created_at FROM web_customers WHERE phone = $1',
+    [phone]
+  );
+  let customer = custRows[0];
+  if (!customer) {
+    if (name.length < 2) {
+      return res.json({ ok: true, needsRegistration: true });
+    }
+    const hash = await bcrypt.hash(crypto.randomBytes(12).toString('hex'), 10);
+    const { rows: ins } = await query(
+      'INSERT INTO web_customers (name, phone, email, password_hash, address, source) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, name, phone, email, address, source, created_at',
+      [name, phone, '', hash, address, source]
+    );
+    customer = ins[0];
+  } else if (address && !customer.address) {
+    await query('UPDATE web_customers SET address = $1 WHERE id = $2', [address, customer.id]);
+    customer.address = address;
+  }
+
+  await query('DELETE FROM otps WHERE phone = $1', [phone]);
+  res.json({ ok: true, token: signWebToken(customer.id), customer });
+}));
+
 router.post('/api/web/register', asyncHandler(async (req, res) => {
   const name = String(req.body?.name || '').trim();
   const phone = String(req.body?.phone || '').replace(/\D/g, '');
@@ -229,7 +293,12 @@ router.post('/api/public/store/:token/order', asyncHandler(async (req, res) => {
   const poojaType = String(req.body?.poojaType || payload?.poojaType || 'Pooja Samagri').trim();
   const items = Array.isArray(req.body?.items) ? req.body.items : (payload?.items || []);
   const missingItems = Array.isArray(req.body?.missingItems) ? req.body.missingItems : [];
-  const totalAmount = Number(req.body?.totalAmount) || items.reduce((s, x) => s + (Number(x.price) || 0), 0);
+  const totalAmount = Number(req.body?.totalAmount) || items.reduce((s, x) => s + (Number(x.price) || 0) * (Number(x.count) || 1), 0);
+  const paymentStatus = req.body?.paymentStatus === 'paid' ? 'paid' : 'pending';
+  const paymentMode = String(req.body?.paymentMode || 'UPI').trim();
+  const paymentId = String(req.body?.paymentId || (paymentStatus === 'paid' ? `PAY-${Date.now()}` : '')).trim();
+  const deliveryLat = String(req.body?.deliveryLat || '').trim();
+  const deliveryLng = String(req.body?.deliveryLng || '').trim();
   const source = tok === 'direct' ? 'direct' : 'ayyagaru_link';
 
   if (customerName.length < 2 || !/^[6-9]\d{9}$/.test(phone) || address.length < 3) {
@@ -241,8 +310,8 @@ router.post('/api/public/store/:token/order', asyncHandler(async (req, res) => {
 
   const orderToken = tok === 'direct' ? crypto.randomBytes(6).toString('hex') : tok;
   const { rows } = await query(
-    `INSERT INTO store_orders (token, user_id, web_customer_id, booking_id, customer_name, phone, address, pooja_type, items_json, missing_items_json, total_amount, source, notes)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`,
+    `INSERT INTO store_orders (token, user_id, web_customer_id, booking_id, customer_name, phone, address, pooja_type, items_json, missing_items_json, total_amount, source, notes, status, payment_status, payment_mode, payment_id, delivery_lat, delivery_lng)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) RETURNING id`,
     [
       orderToken,
       payload?.userId || null,
@@ -257,12 +326,60 @@ router.post('/api/public/store/:token/order', asyncHandler(async (req, res) => {
       totalAmount,
       source,
       notes,
+      paymentStatus === 'paid' ? 'confirmed' : 'pending',
+      paymentStatus,
+      paymentMode,
+      paymentId,
+      deliveryLat,
+      deliveryLng,
     ]
   );
 
   const orderId = Number(rows[0].id);
   const whatsappMissingUrl = buildMissingWhatsAppUrl(phone, customerName, poojaType, missingItems, orderId);
-  res.status(201).json({ ok: true, orderId, status: 'pending', totalAmount, missingItems, whatsappMissingUrl });
+  res.status(201).json({
+    ok: true,
+    orderId,
+    status: paymentStatus === 'paid' ? 'confirmed' : 'pending',
+    paymentStatus,
+    paymentId,
+    totalAmount,
+    missingItems,
+    whatsappMissingUrl,
+  });
+}));
+
+/* Admin Store Orders Management */
+router.get('/api/web/admin/orders', asyncHandler(async (_req, res) => {
+  const { rows } = await query(
+    `SELECT id, token, customer_name AS "customerName", phone, address, pooja_type AS "poojaType",
+            items_json, missing_items_json, total_amount AS "totalAmount", source, notes,
+            status, payment_status AS "paymentStatus", payment_mode AS "paymentMode", payment_id AS "paymentId",
+            delivery_lat AS "deliveryLat", delivery_lng AS "deliveryLng", created_at AS "createdAt"
+     FROM store_orders
+     ORDER BY id DESC
+     LIMIT 100`
+  );
+  res.json(
+    rows.map((r) => {
+      let items = [];
+      let missingItems = [];
+      try { items = JSON.parse(r.items_json || '[]'); } catch {}
+      try { missingItems = JSON.parse(r.missing_items_json || '[]'); } catch {}
+      return { ...r, items, missingItems };
+    })
+  );
+}));
+
+router.patch('/api/web/admin/orders/:id/status', asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const status = String(req.body?.status || '').trim();
+  if (!['pending', 'confirmed', 'packed', 'dispatched', 'delivered', 'cancelled'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid status' });
+  }
+  const result = await query('UPDATE store_orders SET status = $1 WHERE id = $2', [status, id]);
+  if (!result.rowCount) return res.status(404).json({ error: 'Order not found' });
+  res.json({ ok: true, id, status });
 }));
 
 async function renderWebsiteHtml(sharedPayload) {
@@ -618,6 +735,7 @@ router.get('/', asyncHandler(async (_req, res) => {
 }));
 
 router.get('/store', asyncHandler(async (_req, res) => {
+  if (fs.existsSync(ANGULAR_STORE_INDEX)) return res.sendFile(ANGULAR_STORE_INDEX);
   if (fs.existsSync(FRONTEND_INDEX)) return res.sendFile(FRONTEND_INDEX);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(await renderWebsiteHtml(null));
@@ -626,6 +744,7 @@ router.get('/store', asyncHandler(async (_req, res) => {
 router.get('/store/:token', asyncHandler(async (req, res) => {
   const payload = await loadSharePayload(String(req.params.token || '').trim());
   if (!payload) return res.status(404).send('<h2>Samagri list not found or expired.</h2>');
+  if (fs.existsSync(ANGULAR_STORE_INDEX)) return res.sendFile(ANGULAR_STORE_INDEX);
   if (fs.existsSync(FRONTEND_INDEX)) return res.sendFile(FRONTEND_INDEX);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(await renderWebsiteHtml(payload));
