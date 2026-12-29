@@ -14,6 +14,9 @@ CREATE TABLE IF NOT EXISTS users (
   sub_active INTEGER DEFAULT 0,
   sub_plan TEXT DEFAULT 'yearly_1299',
   sub_expires_at TEXT DEFAULT '',
+  referral_code TEXT UNIQUE,
+  referred_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  wallet_balance DOUBLE PRECISION NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -127,6 +130,16 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   status TEXT NOT NULL,
   started_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS wallet_transactions (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  from_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  type TEXT NOT NULL CHECK(type IN ('commission','withdrawal')),
+  amount DOUBLE PRECISION NOT NULL,
+  note TEXT DEFAULT '',
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 

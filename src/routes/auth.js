@@ -42,6 +42,8 @@ function sanitizeUser(u) {
     locations: u.locations || '',
     notify: Boolean(u.notify),
     lang: u.lang === 'en' ? 'en' : 'te',
+    referralCode: u.referral_code || '',
+    walletBalance: Number(u.wallet_balance || 0),
   };
 }
 
@@ -111,6 +113,7 @@ router.post('/register', async (req, res, next) => {
     const name = String(req.body?.name || '').trim();
     const username = String(req.body?.username || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
+    const referralCode = String(req.body?.referralCode || '').trim().toUpperCase();
 
     if (otp !== null) {
       const { rows: otpRows } = await query('SELECT code, expires_at FROM otps WHERE phone = $1', [phone]);
@@ -137,15 +140,25 @@ router.post('/register', async (req, res, next) => {
       return res.status(409).json({ error: 'Phone, email, or username already registered' });
     }
 
+    let referredBy = null;
+    if (referralCode) {
+      const { rows: refRows } = await query('SELECT id FROM users WHERE UPPER(referral_code) = $1', [referralCode]);
+      if (!refRows[0]) {
+        return res.status(400).json({ error: 'Invalid referral code' });
+      }
+      referredBy = Number(refRows[0].id);
+    }
+
     const passwordHash = await bcrypt.hash(password, 10);
     const trialExpires = new Date();
     trialExpires.setDate(trialExpires.getDate() + 30);
+    const newReferralCode = 'PD' + crypto.randomBytes(3).toString('hex').toUpperCase();
 
     const userId = await runTx(async (client) => {
       const ins = await client.query(
-        `INSERT INTO users (phone, email, username, password_hash, name, sub_active, sub_plan, sub_expires_at)
-         VALUES ($1, $2, $3, $4, $5, 1, $6, $7) RETURNING id`,
-        [phone, email, username, passwordHash, name, 'trial_1m', trialExpires.toISOString()]
+        `INSERT INTO users (phone, email, username, password_hash, name, sub_active, sub_plan, sub_expires_at, referral_code, referred_by)
+         VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9) RETURNING id`,
+        [phone, email, username, passwordHash, name, 'trial_1m', trialExpires.toISOString(), newReferralCode, referredBy]
       );
       const uid = Number(ins.rows[0].id);
       for (const tp of DEFAULT_PUJA_TYPES) {

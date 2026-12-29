@@ -151,6 +151,12 @@ router.get('/bootstrap', asyncHandler(async (req, res) => {
     user = refreshed.rows[0];
   }
 
+  if (!user.referral_code) {
+    const generatedCode = `PD${1000 + Number(uid)}`;
+    await query('UPDATE users SET referral_code = $1 WHERE id = $2', [generatedCode, uid]);
+    user.referral_code = generatedCode;
+  }
+
   const [
     typesRes,
     customersRes,
@@ -161,6 +167,8 @@ router.get('/bootstrap', asyncHandler(async (req, res) => {
     remindersRes,
     ritualsRes,
     stockRes,
+    refCountRes,
+    walletTxRes,
     catalogData,
   ] = await Promise.all([
     query('SELECT name FROM puja_types WHERE user_id = $1 ORDER BY id', [uid]),
@@ -175,6 +183,8 @@ router.get('/bootstrap', asyncHandler(async (req, res) => {
     query('SELECT id, title, date, time, done FROM reminders WHERE user_id = $1 ORDER BY date, time', [uid]),
     query('SELECT id, family, gotram, type, date, tithi, reminder_date AS "reminderDate" FROM rituals WHERE user_id = $1 ORDER BY date', [uid]),
     query('SELECT id, name, qty, unit, min_qty AS "minQty" FROM stock WHERE user_id = $1 ORDER BY id DESC', [uid]),
+    query('SELECT COUNT(*)::int AS cnt FROM users WHERE referred_by = $1', [uid]),
+    query('SELECT id, type, amount, note, created_at AS "createdAt" FROM wallet_transactions WHERE user_id = $1 ORDER BY id DESC LIMIT 30', [uid]),
     loadCatalogFromDb(),
   ]);
 
@@ -212,6 +222,18 @@ router.get('/bootstrap', asyncHandler(async (req, res) => {
       notify: Boolean(user.notify),
     },
     subscription: getSubInfo(user),
+    referral: {
+      code: user.referral_code || '',
+      walletBalance: Number(user.wallet_balance || 0),
+      referredCount: refCountRes.rows[0]?.cnt || 0,
+      transactions: walletTxRes.rows.map((tx) => ({
+        id: tx.id,
+        type: tx.type,
+        amount: Number(tx.amount),
+        note: tx.note || '',
+        createdAt: tx.createdAt,
+      })),
+    },
     types: typesRes.rows.map((r) => r.name),
     customers: customersRes.rows,
     bookings,
@@ -258,6 +280,9 @@ router.post('/subscription/activate', asyncHandler(async (req, res) => {
   const expiresAt = expDate.toISOString();
 
   await runTx(async (client) => {
+    const { rows: uRows } = await client.query('SELECT id, name, referred_by FROM users WHERE id = $1', [uid]);
+    const curUser = uRows[0];
+
     await client.query('UPDATE users SET sub_active = 1, sub_plan = $1, sub_expires_at = $2 WHERE id = $3', [
       'yearly_1299',
       expiresAt,
@@ -267,12 +292,62 @@ router.post('/subscription/activate', asyncHandler(async (req, res) => {
       'INSERT INTO subscriptions (user_id, plan, amount, status, started_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6)',
       [uid, 'yearly_1299', YEARLY_PRICE, 'active', startedAt, expiresAt]
     );
+
+    // Credit 5% referral commission to referrer's wallet on subscription
+    if (curUser?.referred_by) {
+      const { rows: alreadyRows } = await client.query(
+        "SELECT id FROM wallet_transactions WHERE user_id = $1 AND from_user_id = $2 AND type = 'commission'",
+        [curUser.referred_by, uid]
+      );
+      if (!alreadyRows[0]) {
+        const commission = Number((YEARLY_PRICE * 0.05).toFixed(2));
+        await client.query('UPDATE users SET wallet_balance = COALESCE(wallet_balance, 0) + $1 WHERE id = $2', [
+          commission,
+          curUser.referred_by,
+        ]);
+        await client.query(
+          'INSERT INTO wallet_transactions (user_id, from_user_id, type, amount, note) VALUES ($1, $2, $3, $4, $5)',
+          [
+            curUser.referred_by,
+            uid,
+            'commission',
+            commission,
+            `5% referral commission from ${curUser.name} (₹${YEARLY_PRICE} plan)`,
+          ]
+        );
+      }
+    }
   });
 
   res.json({
     ok: true,
     subscription: { active: true, isTrial: false, isPaid: true, plan: 'yearly_1299', price: YEARLY_PRICE, expiresAt },
   });
+}));
+
+/* Referral Wallet */
+router.post('/wallet/withdraw', asyncHandler(async (req, res) => {
+  const uid = req.userId;
+  const amount = Number(req.body?.amount);
+  const note = String(req.body?.note || 'Wallet withdrawal').trim();
+  if (!(amount > 0)) return res.status(400).json({ error: 'Valid withdrawal amount required' });
+
+  const result = await runTx(async (client) => {
+    const { rows } = await client.query('SELECT wallet_balance FROM users WHERE id = $1 FOR UPDATE', [uid]);
+    const bal = Number(rows[0]?.wallet_balance || 0);
+    if (amount > bal) {
+      throw Object.assign(new Error('Insufficient wallet balance'), { status: 400 });
+    }
+    const nextBal = Number((bal - amount).toFixed(2));
+    await client.query('UPDATE users SET wallet_balance = $1 WHERE id = $2', [nextBal, uid]);
+    const txRes = await client.query(
+      'INSERT INTO wallet_transactions (user_id, from_user_id, type, amount, note) VALUES ($1, NULL, $2, $3, $4) RETURNING id, type, amount, note, created_at AS "createdAt"',
+      [uid, 'withdrawal', amount, note]
+    );
+    return { walletBalance: nextBal, transaction: txRes.rows[0] };
+  });
+
+  res.status(201).json({ ok: true, ...result });
 }));
 
 /* Puja Types */
