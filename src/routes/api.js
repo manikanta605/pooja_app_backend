@@ -16,6 +16,28 @@ const todayIso = () => {
 };
 
 const YEARLY_PRICE = 1299;
+const SUPER_ADMIN_PHONE = process.env.SUPER_ADMIN_PHONE || '9014383429';
+
+function normalizePhone10(phone) {
+  return String(phone || '').replace(/\D/g, '').slice(-10);
+}
+
+function isSuperAdminPhone(phone) {
+  const norm = normalizePhone10(phone);
+  return Boolean(norm) && norm === normalizePhone10(SUPER_ADMIN_PHONE);
+}
+
+async function requireSuperAdmin(req, res, next) {
+  try {
+    const { rows } = await query('SELECT phone FROM users WHERE id = $1', [req.userId]);
+    if (!isSuperAdminPhone(rows[0]?.phone)) {
+      return res.status(403).json({ error: 'Super Admin access required' });
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
+}
 
 function getSubInfo(user) {
   const active =
@@ -917,6 +939,91 @@ router.get('/store/orders', asyncHandler(async (req, res) => {
       };
     })
   );
+}));
+
+/* Super Admin: Subscription & Payment Overview */
+router.get('/super-admin/subscriptions', requireSuperAdmin, asyncHandler(async (req, res) => {
+  const { rows: userRows } = await query(
+    'SELECT id, name, phone, email, username, locations, sub_active, sub_plan, sub_expires_at, wallet_balance, created_at FROM users ORDER BY created_at DESC'
+  );
+  const { rows: subRows } = await query(
+    'SELECT s.id, s.user_id, s.plan, s.amount, s.status, s.started_at, s.expires_at, s.created_at, u.name, u.phone FROM subscriptions s JOIN users u ON u.id = s.user_id ORDER BY s.created_at DESC'
+  );
+
+  const latestPaidByUser = new Map();
+  for (const s of subRows) {
+    if (!latestPaidByUser.has(s.user_id)) {
+      latestPaidByUser.set(s.user_id, s);
+    }
+  }
+
+  const subscribed = [];
+  const notSubscribed = [];
+  let trialCount = 0;
+  let expiredCount = 0;
+
+  for (const u of userRows) {
+    const info = getSubInfo(u);
+    const latestPaid = latestPaidByUser.get(u.id);
+    const base = {
+      id: u.id,
+      name: u.name,
+      phone: u.phone,
+      email: u.email || '',
+      locations: u.locations || '',
+      plan: info.plan,
+      expiresAt: info.expiresAt,
+      createdAt: u.created_at,
+    };
+
+    if (info.isPaid) {
+      subscribed.push({
+        ...base,
+        status: 'Paid Active',
+        amount: latestPaid ? Number(latestPaid.amount) : YEARLY_PRICE,
+        startedAt: latestPaid?.started_at || '',
+      });
+    } else {
+      const statusLabel = info.isTrial ? '1-Month Trial' : 'Not Subscribed';
+      if (info.isTrial) trialCount += 1;
+      else expiredCount += 1;
+      notSubscribed.push({
+        ...base,
+        status: statusLabel,
+        isTrial: info.isTrial,
+      });
+    }
+  }
+
+  const payments = subRows.map((s) => ({
+    id: s.id,
+    userId: s.user_id,
+    name: s.name,
+    phone: s.phone,
+    plan: s.plan,
+    amount: Number(s.amount || 0),
+    status: s.status,
+    startedAt: s.started_at,
+    expiresAt: s.expires_at,
+    createdAt: s.created_at,
+  }));
+
+  const totalRevenue = payments.reduce((sum, p) => sum + p.amount, 0);
+
+  res.json({
+    summary: {
+      totalUsers: userRows.length,
+      subscribedCount: subscribed.length,
+      notSubscribedCount: notSubscribed.length,
+      trialCount,
+      expiredCount,
+      totalRevenue,
+      totalPayments: payments.length,
+    },
+    subscribed,
+    notSubscribed,
+    payments,
+  });
 }));
 
 module.exports = router;
