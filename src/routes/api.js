@@ -977,6 +977,18 @@ router.get('/super-admin/subscriptions', requireSuperAdmin, asyncHandler(async (
      ORDER BY f.id DESC
      LIMIT 200`
   );
+  const { rows: storeOrderRows } = await query(
+    `SELECT id, token, user_id AS "userId", booking_id AS "bookingId",
+            customer_name AS "customerName", phone, address, pooja_type AS "poojaType",
+            items_json, missing_items_json, total_amount AS "totalAmount",
+            source, notes, status, payment_status AS "paymentStatus",
+            payment_mode AS "paymentMode", payment_id AS "paymentId",
+            delivery_lat AS "deliveryLat", delivery_lng AS "deliveryLng",
+            created_at AS "createdAt"
+     FROM store_orders
+     ORDER BY id DESC
+     LIMIT 200`
+  );
 
   const latestPaidByUser = new Map();
   for (const s of subRows) {
@@ -1062,6 +1074,35 @@ router.get('/super-admin/subscriptions', requireSuperAdmin, asyncHandler(async (
     };
   });
 
+  const storeOrders = storeOrderRows.map((r) => {
+    let items = [];
+    let missingItems = [];
+    try { items = JSON.parse(r.items_json || '[]'); } catch {}
+    try { missingItems = JSON.parse(r.missing_items_json || '[]'); } catch {}
+    return {
+      id: r.id,
+      token: r.token,
+      userId: r.userId,
+      bookingId: r.bookingId,
+      customerName: r.customerName,
+      phone: r.phone,
+      address: r.address,
+      poojaType: r.poojaType,
+      items,
+      missingItems,
+      totalAmount: Number(r.totalAmount || 0),
+      source: r.source || 'direct',
+      notes: r.notes || '',
+      status: r.status || 'pending',
+      paymentStatus: r.paymentStatus || 'pending',
+      paymentMode: r.paymentMode || 'UPI',
+      paymentId: r.paymentId || '',
+      deliveryLat: r.deliveryLat || '',
+      deliveryLng: r.deliveryLng || '',
+      createdAt: r.createdAt,
+    };
+  });
+
   res.json({
     summary: {
       totalUsers: userRows.length,
@@ -1073,13 +1114,39 @@ router.get('/super-admin/subscriptions', requireSuperAdmin, asyncHandler(async (
       totalPayments: payments.length,
       ayyagaruSamanCount: ayyagaruSamanOrders.length,
       feedbackCount: feedbackRows.length,
+      storeOrdersCount: storeOrders.length,
     },
     subscribed,
     notSubscribed,
     payments,
     ayyagaruSamanOrders,
     feedbacks: feedbackRows,
+    storeOrders,
   });
+}));
+
+router.patch('/super-admin/orders/:id/status', requireSuperAdmin, asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const status = String(req.body?.status || '').trim().toLowerCase();
+  const allowed = ['pending', 'confirmed', 'packed', 'dispatched', 'delivered', 'cancelled'];
+  if (!id || !allowed.includes(status)) {
+    return res.status(400).json({ error: 'Invalid order id or status' });
+  }
+  const { rowCount } = await query('UPDATE store_orders SET status = $1 WHERE id = $2', [status, id]);
+  if (!rowCount) return res.status(404).json({ error: 'Order not found' });
+  res.json({ ok: true, id, status });
+}));
+
+router.patch('/super-admin/orders/:id/payment-status', requireSuperAdmin, asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const paymentStatus = String(req.body?.paymentStatus || '').trim().toLowerCase();
+  const allowed = ['pending', 'paid', 'failed'];
+  if (!id || !allowed.includes(paymentStatus)) {
+    return res.status(400).json({ error: 'Invalid order id or paymentStatus' });
+  }
+  const { rowCount } = await query('UPDATE store_orders SET payment_status = $1 WHERE id = $2', [paymentStatus, id]);
+  if (!rowCount) return res.status(404).json({ error: 'Order not found' });
+  res.json({ ok: true, id, paymentStatus });
 }));
 
 router.post('/feedback', asyncHandler(async (req, res) => {
