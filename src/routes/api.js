@@ -1,5 +1,6 @@
 const express = require('express');
 const crypto = require('node:crypto');
+const bcrypt = require('bcryptjs');
 const { query, runTx } = require('../db.postgres');
 const { authRequired } = require('../middleware/auth');
 const { extractSamagriFromImage } = require('../reducto');
@@ -17,21 +18,23 @@ const todayIso = () => {
 
 const YEARLY_PRICE = 1299;
 const SUPER_ADMIN_PHONE = process.env.SUPER_ADMIN_PHONE || '9014383429';
+const SUPER_ADMIN_EMAIL = (process.env.SUPER_ADMIN_EMAIL || 'charymani01@gmail.com').trim().toLowerCase();
 
 function normalizePhone10(phone) {
   return String(phone || '').replace(/\D/g, '').slice(-10);
 }
 
-function isSuperAdminPhone(phone) {
-  const norm = normalizePhone10(phone);
-  return Boolean(norm) && norm === normalizePhone10(SUPER_ADMIN_PHONE);
+function isSuperAdminUser(user) {
+  const phoneMatch = normalizePhone10(user?.phone) === normalizePhone10(SUPER_ADMIN_PHONE);
+  const emailMatch = String(user?.email || '').trim().toLowerCase() === SUPER_ADMIN_EMAIL;
+  return phoneMatch && emailMatch;
 }
 
 async function requireSuperAdmin(req, res, next) {
   try {
-    const { rows } = await query('SELECT phone FROM users WHERE id = $1', [req.userId]);
-    if (!isSuperAdminPhone(rows[0]?.phone)) {
-      return res.status(403).json({ error: 'Super Admin access required' });
+    const { rows } = await query('SELECT phone, email FROM users WHERE id = $1', [req.userId]);
+    if (!isSuperAdminUser(rows[0])) {
+      return res.status(403).json({ error: 'Super Admin access required (phone & email mismatch)' });
     }
     next();
   } catch (err) {
@@ -369,6 +372,15 @@ router.put('/profile', asyncHandler(async (req, res) => {
   const locations = req.body?.locations !== undefined ? String(req.body.locations).trim() : (cur.locations || '');
   const notify = req.body?.notify !== undefined ? (req.body.notify ? 1 : 0) : cur.notify;
   const lang = req.body?.lang === 'en' ? 'en' : req.body?.lang === 'te' ? 'te' : cur.lang;
+
+  if (!isSuperAdminUser(cur)) {
+    if (
+      normalizePhone10(phone) === normalizePhone10(SUPER_ADMIN_PHONE) ||
+      email === SUPER_ADMIN_EMAIL
+    ) {
+      return res.status(403).json({ error: 'This phone/email is reserved' });
+    }
+  }
 
   await query(
     'UPDATE users SET name=$1, phone=$2, email=$3, addr=$4, locations=$5, notify=$6, lang=$7 WHERE id=$8',
@@ -944,7 +956,7 @@ router.get('/store/orders', asyncHandler(async (req, res) => {
 /* Super Admin: Subscription & Payment Overview */
 router.get('/super-admin/subscriptions', requireSuperAdmin, asyncHandler(async (req, res) => {
   const { rows: userRows } = await query(
-    'SELECT id, name, phone, email, username, locations, sub_active, sub_plan, sub_expires_at, wallet_balance, created_at FROM users ORDER BY created_at DESC'
+    'SELECT id, name, phone, email, username, password_hash, addr, locations, referral_code, sub_active, sub_plan, sub_expires_at, wallet_balance, created_at FROM users ORDER BY created_at DESC'
   );
   const { rows: subRows } = await query(
     'SELECT s.id, s.user_id, s.plan, s.amount, s.status, s.started_at, s.expires_at, s.created_at, u.name, u.phone FROM subscriptions s JOIN users u ON u.id = s.user_id ORDER BY s.created_at DESC'
@@ -968,9 +980,14 @@ router.get('/super-admin/subscriptions', requireSuperAdmin, asyncHandler(async (
     const base = {
       id: u.id,
       name: u.name,
+      username: u.username,
       phone: u.phone,
       email: u.email || '',
+      addr: u.addr || '',
       locations: u.locations || '',
+      referralCode: u.referral_code || '',
+      walletBalance: Number(u.wallet_balance || 0),
+      hasPassword: Boolean(u.password_hash),
       plan: info.plan,
       expiresAt: info.expiresAt,
       createdAt: u.created_at,
@@ -1024,6 +1041,18 @@ router.get('/super-admin/subscriptions', requireSuperAdmin, asyncHandler(async (
     notSubscribed,
     payments,
   });
+}));
+
+router.post('/super-admin/reset-password', requireSuperAdmin, asyncHandler(async (req, res) => {
+  const userId = Number(req.body?.userId);
+  const newPassword = String(req.body?.newPassword || '');
+  if (!userId || newPassword.length < 6) {
+    return res.status(400).json({ error: 'Valid userId and password (min 6 chars) required' });
+  }
+  const hash = bcrypt.hashSync(newPassword, 10);
+  const { rowCount } = await query('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, userId]);
+  if (!rowCount) return res.status(404).json({ error: 'User not found' });
+  res.json({ ok: true });
 }));
 
 module.exports = router;
