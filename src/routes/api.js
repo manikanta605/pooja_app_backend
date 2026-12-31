@@ -961,6 +961,14 @@ router.get('/super-admin/subscriptions', requireSuperAdmin, asyncHandler(async (
   const { rows: subRows } = await query(
     'SELECT s.id, s.user_id, s.plan, s.amount, s.status, s.started_at, s.expires_at, s.created_at, u.name, u.phone FROM subscriptions s JOIN users u ON u.id = s.user_id ORDER BY s.created_at DESC'
   );
+  const { rows: samanRows } = await query(
+    `SELECT id, token, user_id AS "userId", booking_id AS "bookingId", customer_name AS "priestName",
+            phone, address, pooja_type AS "poojaType", items_json, notes, status, created_at AS "createdAt"
+     FROM store_orders
+     WHERE source = 'ayyagaru_saman'
+     ORDER BY id DESC
+     LIMIT 200`
+  );
 
   const latestPaidByUser = new Map();
   for (const s of subRows) {
@@ -1027,6 +1035,25 @@ router.get('/super-admin/subscriptions', requireSuperAdmin, asyncHandler(async (
 
   const totalRevenue = payments.reduce((sum, p) => sum + p.amount, 0);
 
+  const ayyagaruSamanOrders = samanRows.map((r) => {
+    let items = [];
+    try { items = JSON.parse(r.items_json || '[]'); } catch {}
+    return {
+      id: r.id,
+      token: r.token,
+      userId: r.userId,
+      bookingId: r.bookingId,
+      priestName: r.priestName,
+      phone: r.phone,
+      address: r.address,
+      poojaType: r.poojaType,
+      items,
+      notes: r.notes || '',
+      status: r.status || 'pending',
+      createdAt: r.createdAt,
+    };
+  });
+
   res.json({
     summary: {
       totalUsers: userRows.length,
@@ -1036,10 +1063,53 @@ router.get('/super-admin/subscriptions', requireSuperAdmin, asyncHandler(async (
       expiredCount,
       totalRevenue,
       totalPayments: payments.length,
+      ayyagaruSamanCount: ayyagaruSamanOrders.length,
     },
     subscribed,
     notSubscribed,
     payments,
+    ayyagaruSamanOrders,
+  });
+}));
+
+router.post('/store/ayyagaru-saman', requireSubscription, asyncHandler(async (req, res) => {
+  const uid = req.userId;
+  const { rows: uRows } = await query('SELECT id, name, phone, addr FROM users WHERE id = $1', [uid]);
+  const priest = uRows[0];
+  if (!priest) return res.status(404).json({ error: 'User not found' });
+
+  const deliveryAddress = String(req.body?.address || priest.addr || '').trim();
+  if (!deliveryAddress) {
+    return res.status(400).json({ error: 'Delivery address is required' });
+  }
+  const priestPhone = String(req.body?.phone || priest.phone || '').trim();
+  const poojaType = String(req.body?.poojaType || 'Pooja Samagri').trim();
+  const bookingId = req.body?.bookingId ? Number(req.body.bookingId) : null;
+  const notes = String(req.body?.notes || '').trim();
+  const items = Array.isArray(req.body?.items) ? req.body.items : [];
+  const token = `as_${crypto.randomBytes(5).toString('hex')}`;
+
+  const { rows } = await query(
+    `INSERT INTO store_orders (token, user_id, booking_id, customer_name, phone, address, pooja_type, items_json, source, notes, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ayyagaru_saman', $9, 'pending')
+     RETURNING id, created_at AS "createdAt"`,
+    [token, uid, bookingId, priest.name, priestPhone, deliveryAddress, poojaType, JSON.stringify(items), notes]
+  );
+
+  res.status(201).json({
+    ok: true,
+    order: {
+      id: rows[0].id,
+      token,
+      priestName: priest.name,
+      phone: priestPhone,
+      address: deliveryAddress,
+      poojaType,
+      items,
+      notes,
+      status: 'pending',
+      createdAt: rows[0].createdAt,
+    },
   });
 }));
 
