@@ -1149,6 +1149,19 @@ router.patch('/super-admin/orders/:id/payment-status', requireSuperAdmin, asyncH
   res.json({ ok: true, id, paymentStatus });
 }));
 
+router.patch('/super-admin/orders/:id/items', requireSuperAdmin, asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const items = Array.isArray(req.body?.items) ? req.body.items : [];
+  const missingItems = Array.isArray(req.body?.missingItems) ? req.body.missingItems : [];
+  if (!id) return res.status(400).json({ error: 'Invalid order id' });
+  const { rowCount } = await query(
+    'UPDATE store_orders SET items_json = $1, missing_items_json = $2 WHERE id = $3',
+    [JSON.stringify(items), JSON.stringify(missingItems), id]
+  );
+  if (!rowCount) return res.status(404).json({ error: 'Order not found' });
+  res.json({ ok: true, id, items, missingItems });
+}));
+
 router.post('/feedback', asyncHandler(async (req, res) => {
   const uid = req.userId;
   const category = req.body?.category === 'suggestion' ? 'suggestion' : 'feedback';
