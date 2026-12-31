@@ -23,6 +23,7 @@ const { initPostgresSchema, testConnection } = require('./db.postgres');
 const authRoutes = require('./routes/auth');
 const apiRoutes = require('./routes/api');
 const storeWebRoutes = require('./routes/storeWeb');
+const razorpayRoutes = require('./routes/razorpay');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 4000;
@@ -52,6 +53,7 @@ if (fs.existsSync(frontendDir)) {
 
 app.use('/', storeWebRoutes);
 app.use('/api/auth', authRoutes);
+app.use('/api', razorpayRoutes);
 app.use('/api', apiRoutes);
 
 app.use((err, _req, res, _next) => {
