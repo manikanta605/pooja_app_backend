@@ -969,6 +969,14 @@ router.get('/super-admin/subscriptions', requireSuperAdmin, asyncHandler(async (
      ORDER BY id DESC
      LIMIT 200`
   );
+  const { rows: feedbackRows } = await query(
+    `SELECT f.id, f.user_id AS "userId", f.category, f.rating, f.message, f.created_at AS "createdAt",
+            u.name, u.username, u.phone, u.email
+     FROM feedbacks f
+     JOIN users u ON u.id = f.user_id
+     ORDER BY f.id DESC
+     LIMIT 200`
+  );
 
   const latestPaidByUser = new Map();
   for (const s of subRows) {
@@ -1064,12 +1072,30 @@ router.get('/super-admin/subscriptions', requireSuperAdmin, asyncHandler(async (
       totalRevenue,
       totalPayments: payments.length,
       ayyagaruSamanCount: ayyagaruSamanOrders.length,
+      feedbackCount: feedbackRows.length,
     },
     subscribed,
     notSubscribed,
     payments,
     ayyagaruSamanOrders,
+    feedbacks: feedbackRows,
   });
+}));
+
+router.post('/feedback', asyncHandler(async (req, res) => {
+  const uid = req.userId;
+  const category = req.body?.category === 'suggestion' ? 'suggestion' : 'feedback';
+  const ratingRaw = Number(req.body?.rating);
+  const rating = Number.isFinite(ratingRaw) ? Math.min(5, Math.max(1, Math.round(ratingRaw))) : 5;
+  const message = String(req.body?.message || '').trim();
+  if (message.length < 3) {
+    return res.status(400).json({ error: 'Please enter your feedback or suggestion' });
+  }
+  const { rows } = await query(
+    'INSERT INTO feedbacks (user_id, category, rating, message) VALUES ($1, $2, $3, $4) RETURNING id, category, rating, message, created_at AS "createdAt"',
+    [uid, category, rating, message]
+  );
+  res.status(201).json({ ok: true, feedback: rows[0] });
 }));
 
 router.post('/store/ayyagaru-saman', requireSubscription, asyncHandler(async (req, res) => {
