@@ -16,7 +16,7 @@ const todayIso = () => {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 };
 
-const YEARLY_PRICE = 1299;
+const YEARLY_PRICE = 1;
 const SUPER_ADMIN_PHONE = process.env.SUPER_ADMIN_PHONE || '9014383429';
 const SUPER_ADMIN_EMAIL = (process.env.SUPER_ADMIN_EMAIL || 'charymani01@gmail.com').trim().toLowerCase();
 
