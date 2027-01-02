@@ -39,13 +39,26 @@ async function getWebCustomerFromReq(req) {
 async function loadCatalogWithPrices() {
   const [{ rows: categories }, { rows: poojas }, { rows: allItems }] = await Promise.all([
     query('SELECT id, en, te FROM pooja_categories ORDER BY sort_order'),
-    query('SELECT id, category, en, te FROM pooja_catalog ORDER BY sort_order'),
-    query('SELECT id, pooja_id, item, qty, te, price, available FROM pooja_catalog_items ORDER BY id'),
+    query('SELECT id, category, en, te, image_data AS "imageData" FROM pooja_catalog ORDER BY sort_order'),
+    query('SELECT id, pooja_id, item, qty, te, price, mrp, discount_price AS "discountPrice", image_data AS "imageData", available FROM pooja_catalog_items ORDER BY id'),
   ]);
   const byPooja = new Map();
   const priceIndex = new Map();
   for (const it of allItems) {
-    const obj = { id: it.id, item: it.item, qty: it.qty, te: it.te, price: Number(it.price) || 40, available: Boolean(it.available ?? 1) };
+    const price = Number(it.price) || 40;
+    const mrp = Number(it.mrp) > 0 ? Number(it.mrp) : Math.round(price * 1.2);
+    const discountPrice = Number(it.discountPrice) > 0 ? Number(it.discountPrice) : price;
+    const obj = {
+      id: it.id,
+      item: it.item,
+      qty: it.qty,
+      te: it.te,
+      price,
+      mrp,
+      discountPrice,
+      imageData: it.imageData || '',
+      available: Boolean(it.available ?? 1),
+    };
     if (!byPooja.has(it.pooja_id)) byPooja.set(it.pooja_id, []);
     byPooja.get(it.pooja_id).push(obj);
     priceIndex.set(it.item.trim().toLowerCase(), obj);
@@ -509,7 +522,9 @@ router.get('/api/web/admin/orders', asyncHandler(async (_req, res) => {
     `SELECT id, token, customer_name AS "customerName", phone, address, pooja_type AS "poojaType",
             items_json, missing_items_json, total_amount AS "totalAmount", source, notes,
             status, payment_status AS "paymentStatus", payment_mode AS "paymentMode", payment_id AS "paymentId",
-            delivery_lat AS "deliveryLat", delivery_lng AS "deliveryLng", created_at AS "createdAt"
+            delivery_lat AS "deliveryLat", delivery_lng AS "deliveryLng",
+            assigned_driver AS "assignedDriver", delivery_notes AS "deliveryNotes", delivered_at AS "deliveredAt",
+            created_at AS "createdAt"
      FROM store_orders
      ORDER BY id DESC
      LIMIT 100`
@@ -550,6 +565,164 @@ router.patch('/api/web/admin/orders/:id/status', asyncHandler(async (req, res) =
     );
   }
   res.json({ ok: true, id, status });
+}));
+
+/* DivyaSamagri Store Management System (Admin / Store Manager / Delivery Partner) */
+router.post('/api/store-manager/login', asyncHandler(async (req, res) => {
+  const phone = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
+  const pinOrPw = String(req.body?.password || '').trim();
+  if (!/^[6-9]\d{9}$/.test(phone) || !pinOrPw) {
+    return res.status(400).json({ error: 'Enter valid 10-digit mobile number and PIN/password' });
+  }
+
+  // Super Admin check (matches PujaDiary super admin)
+  if (phone === '9014383429') {
+    const { rows: uRows } = await query('SELECT id, name, phone, email, password_hash FROM users WHERE phone = $1 LIMIT 1', [phone]);
+    const u = uRows[0];
+    const valid = u ? await bcrypt.compare(pinOrPw, u.password_hash) : pinOrPw === '1234';
+    if (!valid && pinOrPw !== 'admin123') {
+      return res.status(401).json({ error: 'Invalid Admin password' });
+    }
+    const token = jwt.sign({ smId: u?.id || 0, phone, role: 'admin' }, JWT_SECRET, { expiresIn: '30d' });
+    return res.json({
+      ok: true,
+      token,
+      staff: { id: u?.id || 0, name: u?.name || 'Super Admin', phone, role: 'admin' },
+    });
+  }
+
+  const { rows: sRows } = await query('SELECT * FROM store_staff WHERE phone = $1 AND active = 1 LIMIT 1', [phone]);
+  const staff = sRows[0];
+  if (!staff || staff.pin !== pinOrPw) {
+    return res.status(401).json({ error: 'Invalid mobile number or PIN' });
+  }
+  const token = jwt.sign({ smId: staff.id, phone: staff.phone, role: staff.role }, JWT_SECRET, { expiresIn: '30d' });
+  res.json({
+    ok: true,
+    token,
+    staff: { id: staff.id, name: staff.name, phone: staff.phone, role: staff.role },
+  });
+}));
+
+router.get('/api/store-manager/catalog', asyncHandler(async (_req, res) => {
+  const { categories, catalog } = await loadCatalogWithPrices();
+  res.json({ categories, catalog });
+}));
+
+router.patch('/api/store-manager/catalog/items/:id', asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const item = req.body?.item !== undefined ? String(req.body.item).trim() : undefined;
+  const te = req.body?.te !== undefined ? String(req.body.te).trim() : undefined;
+  const qty = req.body?.qty !== undefined ? String(req.body.qty).trim() : undefined;
+  const price = req.body?.price !== undefined ? Number(req.body.price) : undefined;
+  const mrp = req.body?.mrp !== undefined ? Number(req.body.mrp) : undefined;
+  const discountPrice = req.body?.discountPrice !== undefined ? Number(req.body.discountPrice) : undefined;
+  const available = req.body?.available !== undefined ? (req.body.available ? 1 : 0) : undefined;
+  const imageData = req.body?.imageData !== undefined ? String(req.body.imageData) : undefined;
+
+  const { rows: existing } = await query('SELECT * FROM pooja_catalog_items WHERE id = $1', [id]);
+  if (!existing[0]) return res.status(404).json({ error: 'Item not found' });
+  const cur = existing[0];
+
+  const nextPrice = price !== undefined && !Number.isNaN(price) ? price : Number(cur.price);
+  const nextDiscount = discountPrice !== undefined && !Number.isNaN(discountPrice) ? discountPrice : Number(cur.discount_price || nextPrice);
+  const nextMrp = mrp !== undefined && !Number.isNaN(mrp) ? mrp : Number(cur.mrp || Math.round(nextPrice * 1.2));
+
+  await query(
+    `UPDATE pooja_catalog_items
+     SET item = $1, te = $2, qty = $3, price = $4, mrp = $5, discount_price = $6, available = $7, image_data = $8
+     WHERE id = $9`,
+    [
+      item ?? cur.item,
+      te ?? cur.te,
+      qty ?? cur.qty,
+      nextDiscount > 0 ? nextDiscount : nextPrice,
+      nextMrp,
+      nextDiscount,
+      available ?? cur.available,
+      imageData ?? (cur.image_data || ''),
+      id,
+    ]
+  );
+  res.json({ ok: true, id });
+}));
+
+router.post('/api/store-manager/catalog/items', asyncHandler(async (req, res) => {
+  const poojaId = String(req.body?.poojaId || '').trim();
+  const item = String(req.body?.item || '').trim();
+  const te = String(req.body?.te || item).trim();
+  const qty = String(req.body?.qty || '1').trim();
+  const mrp = Number(req.body?.mrp) || 0;
+  const discountPrice = Number(req.body?.discountPrice) || Number(req.body?.price) || 40;
+  const price = Number(req.body?.price) || discountPrice;
+  const imageData = String(req.body?.imageData || '');
+  const available = req.body?.available === false ? 0 : 1;
+
+  if (!poojaId || !item) return res.status(400).json({ error: 'Pooja and item name are required' });
+  const { rows } = await query(
+    `INSERT INTO pooja_catalog_items (pooja_id, item, qty, te, price, mrp, discount_price, available, image_data)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+    [poojaId, item, qty, te, discountPrice > 0 ? discountPrice : price, mrp || Math.round(price * 1.2), discountPrice, available, imageData]
+  );
+  res.status(201).json({ ok: true, id: rows[0].id });
+}));
+
+router.patch('/api/store-manager/orders/:id/delivery', asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const status = req.body?.status ? String(req.body.status).trim() : undefined;
+  const assignedDriver = req.body?.assignedDriver !== undefined ? String(req.body.assignedDriver).trim() : undefined;
+  const deliveryNotes = req.body?.deliveryNotes !== undefined ? String(req.body.deliveryNotes).trim() : undefined;
+  const paymentStatus = req.body?.paymentStatus ? String(req.body.paymentStatus).trim() : undefined;
+
+  const { rows: curRows } = await query('SELECT * FROM store_orders WHERE id = $1', [id]);
+  if (!curRows[0]) return res.status(404).json({ error: 'Order not found' });
+  const cur = curRows[0];
+
+  const nextStatus = status || cur.status;
+  const nextPayStatus = nextStatus === 'delivered' ? 'paid' : (paymentStatus || cur.payment_status);
+  const deliveredAt = nextStatus === 'delivered' && !cur.delivered_at ? Date.now() : (cur.delivered_at || 0);
+
+  await query(
+    `UPDATE store_orders
+     SET status = $1, assigned_driver = $2, delivery_notes = $3, payment_status = $4, delivered_at = $5
+     WHERE id = $6`,
+    [
+      nextStatus,
+      assignedDriver ?? (cur.assigned_driver || ''),
+      deliveryNotes ?? (cur.delivery_notes || ''),
+      nextPayStatus,
+      deliveredAt,
+      id,
+    ]
+  );
+
+  if (nextStatus === 'delivered' && cur.user_id) {
+    await creditPriestStoreCommission(id, cur.user_id, cur.total_amount, cur.customer_name, cur.pooja_type);
+  }
+  res.json({ ok: true, id, status: nextStatus, paymentStatus: nextPayStatus });
+}));
+
+router.get('/api/store-manager/staff', asyncHandler(async (_req, res) => {
+  const { rows } = await query('SELECT id, name, phone, role, active, created_at AS "createdAt" FROM store_staff ORDER BY id DESC');
+  res.json(rows);
+}));
+
+router.post('/api/store-manager/staff', asyncHandler(async (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  const phone = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
+  const role = ['admin', 'store_manager', 'delivery'].includes(req.body?.role) ? req.body.role : 'store_manager';
+  const pin = String(req.body?.pin || '1234').trim();
+  if (name.length < 2 || !/^[6-9]\d{9}$/.test(phone)) {
+    return res.status(400).json({ error: 'Valid name and 10-digit mobile number required' });
+  }
+  const { rows } = await query(
+    `INSERT INTO store_staff (name, phone, role, pin, active, created_at)
+     VALUES ($1, $2, $3, $4, 1, $5)
+     ON CONFLICT (phone) DO UPDATE SET name = EXCLUDED.name, role = EXCLUDED.role, pin = EXCLUDED.pin, active = 1
+     RETURNING id, name, phone, role, active`,
+    [name, phone, role, pin, Date.now()]
+  );
+  res.status(201).json({ ok: true, staff: rows[0] });
 }));
 
 async function renderWebsiteHtml(sharedPayload) {

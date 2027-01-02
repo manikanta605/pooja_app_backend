@@ -64,11 +64,27 @@ async function initPostgresSchema() {
   await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet_balance DOUBLE PRECISION NOT NULL DEFAULT 0');
   await pool.query("ALTER TABLE pooja_catalog ADD COLUMN IF NOT EXISTS image_data TEXT DEFAULT ''");
   await pool.query("ALTER TABLE pooja_catalog_items ADD COLUMN IF NOT EXISTS image_data TEXT DEFAULT ''");
+  await pool.query('ALTER TABLE pooja_catalog_items ADD COLUMN IF NOT EXISTS mrp DOUBLE PRECISION DEFAULT 0');
+  await pool.query('ALTER TABLE pooja_catalog_items ADD COLUMN IF NOT EXISTS discount_price DOUBLE PRECISION DEFAULT 0');
   await pool.query("ALTER TABLE store_orders ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'pending'");
   await pool.query("ALTER TABLE store_orders ADD COLUMN IF NOT EXISTS payment_mode TEXT DEFAULT 'UPI'");
   await pool.query("ALTER TABLE store_orders ADD COLUMN IF NOT EXISTS payment_id TEXT DEFAULT ''");
   await pool.query("ALTER TABLE store_orders ADD COLUMN IF NOT EXISTS delivery_lat TEXT DEFAULT ''");
   await pool.query("ALTER TABLE store_orders ADD COLUMN IF NOT EXISTS delivery_lng TEXT DEFAULT ''");
+  await pool.query("ALTER TABLE store_orders ADD COLUMN IF NOT EXISTS assigned_driver TEXT DEFAULT ''");
+  await pool.query("ALTER TABLE store_orders ADD COLUMN IF NOT EXISTS delivery_notes TEXT DEFAULT ''");
+  await pool.query('ALTER TABLE store_orders ADD COLUMN IF NOT EXISTS delivered_at BIGINT DEFAULT 0');
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS store_staff (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      phone TEXT NOT NULL UNIQUE,
+      role TEXT NOT NULL DEFAULT 'store_manager',
+      pin TEXT NOT NULL DEFAULT '1234',
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at BIGINT NOT NULL DEFAULT 0
+    )
+  `);
 
   const { rows } = await pool.query('SELECT COUNT(*)::int AS cnt FROM pooja_catalog');
   if ((rows[0]?.cnt || 0) === 0) {
