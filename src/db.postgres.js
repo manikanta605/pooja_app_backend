@@ -95,6 +95,112 @@ async function initPostgresSchema() {
       }
     });
   }
+
+  await seedMarketingDefaults();
+}
+
+async function seedMarketingDefaults() {
+  const { rows: bRows } = await pool.query('SELECT COUNT(*)::int AS cnt FROM marketing_banners');
+  if ((bRows[0]?.cnt || 0) === 0) {
+    const defaultBanners = [
+      {
+        campaign_id: 'main-brand-launch',
+        banner_type: 'brand',
+        title_en: 'Your Complete Puja Essentials, Delivered Home.',
+        title_te: 'మీ పూజా సామాగ్రి ఇక మీ ఇంటి వద్దకే!',
+        description_en: 'Pure, temple-grade samagri, brass diyas and complete kits delivered across Hyderabad.',
+        description_te: 'ఒకే చోట మీ పూజా సామాగ్రి',
+        cta_text: 'Shop Now',
+        cta_url: '/puja-items',
+        desktop_image_url: 'assets/images/banners/banner-brand.png',
+        mobile_image_url: 'assets/images/banners/banner-brand.png',
+        display_order: 1
+      },
+      {
+        campaign_id: 'apartment-community',
+        banner_type: 'community',
+        title_en: 'Special Offers for Your Apartment Community',
+        title_te: 'మీ అపార్ట్‌మెంట్ కమ్యూనిటీకి ప్రత్యేక ఆఫర్లు',
+        description_en: 'Exclusive offers and convenient doorstep delivery for apartment residents in Hyderabad.',
+        description_te: 'గృహ సముదాయాలకు ప్రత్యేక డిస్కౌంట్లు మరియు డోర్ డెలివరీ',
+        cta_text: 'Find Your Community',
+        cta_url: '/communities',
+        desktop_image_url: 'assets/images/banners/banner-community.png',
+        mobile_image_url: 'assets/images/banners/banner-community.png',
+        display_order: 2
+      },
+      {
+        campaign_id: 'complete-puja-kits',
+        banner_type: 'puja_kit',
+        title_en: 'Everything You Need for Your Puja.',
+        title_te: 'అన్నీ ఒకేచోట – సంపూర్ణ పూజా కిట్లు',
+        description_en: 'Satyanarayana Vratham, Griha Pravesham and Lakshmi Puja kits with every item included.',
+        description_te: 'ప్రతి పూజకు స్వచ్ఛమైన సామగ్రి',
+        cta_text: 'Explore Puja Kits',
+        cta_url: '/puja-kits',
+        desktop_image_url: 'assets/images/banners/banner-puja-kit.png',
+        mobile_image_url: 'assets/images/banners/banner-puja-kit.png',
+        display_order: 3
+      },
+      {
+        campaign_id: 'monthly-subscription',
+        banner_type: 'monthly_pack',
+        title_en: 'Your Monthly Puja Essentials, Sorted!',
+        title_te: 'మీ నెలవారీ పూజా సామాగ్రి ప్యాక్ సిద్ధం!',
+        description_en: 'Never run out of camphor, wicks, kumkum, turmeric, or agarbatti.',
+        description_te: 'ప్రతి నెలా ఇంటి వద్దకే నాణ్యమైన నిత్య పూజా సామాగ్రి',
+        cta_text: 'Explore Monthly Packs',
+        cta_url: '/monthly-packs',
+        desktop_image_url: 'assets/images/banners/banner-monthly-pack.png',
+        mobile_image_url: 'assets/images/banners/banner-monthly-pack.png',
+        display_order: 4
+      },
+      {
+        campaign_id: 'festival-specials',
+        banner_type: 'festival',
+        title_en: 'Celebrate Every Festival with DivyaSamagri.',
+        title_te: 'ప్రతి పండుగను దివ్య సామాగ్రితో ఆనందంగా జరుపుకోండి',
+        description_en: 'Curated festival kits and checklists for Sankranti, Ugadi, Varalakshmi Vratham and Diwali.',
+        description_te: 'పండుగ ప్రత్యేక కిట్లు మరియు సంపూర్ణ సామాగ్రి జాబితా',
+        cta_text: 'Explore Festival Kits',
+        cta_url: '/festivals',
+        desktop_image_url: 'assets/images/banners/banner-festival.png',
+        mobile_image_url: 'assets/images/banners/banner-festival.png',
+        display_order: 5
+      }
+    ];
+    for (const b of defaultBanners) {
+      await pool.query(
+        `INSERT INTO marketing_banners
+         (campaign_id, banner_type, title_en, title_te, description_en, description_te, cta_text, cta_url, desktop_image_url, mobile_image_url, display_order)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        [b.campaign_id, b.banner_type, b.title_en, b.title_te, b.description_en, b.description_te, b.cta_text, b.cta_url, b.desktop_image_url, b.mobile_image_url, b.display_order]
+      );
+    }
+  }
+
+  const { rows: sRows } = await pool.query('SELECT COUNT(*)::int AS cnt FROM homepage_sections');
+  if ((sRows[0]?.cnt || 0) === 0) {
+    const defaultSections = [
+      { key: 'hero_slider', en: 'Hero Banner Slider', te: 'ప్రధాన బ్యానర్లు', subEn: '', order: 1 },
+      { key: 'shop_by_category', en: 'Shop by Category', te: 'విభాగాల వారీగా కొనండి', subEn: 'Everything for your daily and festival pooja', order: 2 },
+      { key: 'apartment_promo', en: 'Apartment Community Offers', te: 'అపార్ట్‌మెంట్ కమ్యూనిటీ ఆఫర్లు', subEn: 'Exclusive resident discounts & doorstep delivery in Hyderabad', order: 3 },
+      { key: 'popular_puja_kits', en: 'Popular Puja Kits', te: 'ప్రజాదరణ పొందిన పూజా కిట్లు', subEn: 'Click any Puja Kit to view all included items with images', order: 4 },
+      { key: 'daily_essentials', en: 'Daily Puja Essentials', te: 'నిత్య పూజా సామాగ్రి', subEn: 'Pure kumkum, turmeric, camphor, wicks, ghee & brassware', order: 5 },
+      { key: 'festival_offers', en: 'Festival Special Offers', te: 'పండుగ ప్రత్యేక ఆఫర్లు', subEn: 'Limited-time deals, hand-picked for you', order: 6 },
+      { key: 'monthly_packs', en: 'Monthly Subscription Packs', te: 'నెలవారీ పూజా ప్యాక్‌లు', subEn: 'Your monthly puja essentials delivered on schedule', order: 7 },
+      { key: 'why_divyasamagri', en: 'Why Choose DivyaSamagri', te: 'దివ్య సామాగ్రి ఎందుకు?', subEn: 'Pure & Authentic Puja Essentials from trusted makers', order: 8 },
+      { key: 'testimonials', en: 'Loved by Devotees', te: 'భక్తుల అభిప్రాయాలు', subEn: 'What families, associations and priests say', order: 9 },
+      { key: 'faqs', en: 'Frequently Asked Questions', te: 'తరచుగా అడిగే ప్రశ్నలు', subEn: 'Answers about delivery, apartment offers and puja kits', order: 10 }
+    ];
+    for (const s of defaultSections) {
+      await pool.query(
+        `INSERT INTO homepage_sections (section_key, title_en, title_te, subtitle_en, display_order)
+         VALUES ($1,$2,$3,$4,$5) ON CONFLICT (section_key) DO NOTHING`,
+        [s.key, s.en, s.te, s.subEn, s.order]
+      );
+    }
+  }
 }
 
 async function testConnection() {
