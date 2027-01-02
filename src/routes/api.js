@@ -65,7 +65,7 @@ async function requireSubscription(req, res, next) {
     const { rows } = await query('SELECT sub_active, sub_plan, sub_expires_at FROM users WHERE id = $1', [req.userId]);
     if (!getSubInfo(rows[0]).isPaid) {
       return res.status(403).json({
-        error: 'Yearly ₹1,299 subscription required',
+        error: 'Yearly ₹1 subscription required',
         code: 'SUBSCRIPTION_REQUIRED',
       });
     }
@@ -80,7 +80,7 @@ async function requireTrialOrPaid(req, res, next) {
     const { rows } = await query('SELECT sub_active, sub_plan, sub_expires_at FROM users WHERE id = $1', [req.userId]);
     if (!getSubInfo(rows[0]).active) {
       return res.status(403).json({
-        error: 'Trial expired. Yearly ₹1,299 subscription required',
+        error: 'Trial expired. Yearly ₹1 subscription required',
         code: 'SUBSCRIPTION_REQUIRED',
       });
     }
