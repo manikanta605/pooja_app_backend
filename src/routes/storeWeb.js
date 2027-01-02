@@ -244,14 +244,51 @@ router.post('/api/web/login', asyncHandler(async (req, res) => {
   res.json({ ok: true, token: signWebToken(row.id), customer });
 }));
 
+router.post('/api/web/reset-password', asyncHandler(async (req, res) => {
+  const phone = String(req.body?.phone || '').replace(/\D/g, '');
+  const otp = String(req.body?.otp || '').trim();
+  const newPassword = String(req.body?.newPassword || '');
+  if (!/^[6-9]\d{9}$/.test(phone)) return res.status(400).json({ error: 'Valid 10-digit phone required' });
+  if (!otp) return res.status(400).json({ error: 'OTP is required' });
+  if (newPassword.length < 8 || !/[A-Za-z]/.test(newPassword) || !/\d/.test(newPassword)) {
+    return res.status(400).json({ error: 'Password must be 8+ characters with a letter and a number' });
+  }
+
+  const { rows: otpRows } = await query('SELECT code, expires_at FROM otps WHERE phone = $1', [phone]);
+  const otpRow = otpRows[0];
+  if (!otpRow || otpRow.code !== otp || Number(otpRow.expires_at) < Date.now()) {
+    return res.status(400).json({ error: 'Incorrect or expired OTP' });
+  }
+
+  const { rows: custRows } = await query('SELECT id FROM web_customers WHERE phone = $1', [phone]);
+  if (!custRows[0]) return res.status(404).json({ error: 'No account found for this mobile number' });
+
+  const hash = await bcrypt.hash(newPassword, 10);
+  await query('UPDATE web_customers SET password_hash = $1 WHERE id = $2', [hash, custRows[0].id]);
+  await query('DELETE FROM otps WHERE phone = $1', [phone]);
+  res.json({ ok: true });
+}));
+
 router.get('/api/web/me', asyncHandler(async (req, res) => {
   const customer = await getWebCustomerFromReq(req);
   if (!customer) return res.status(401).json({ error: 'Not logged in' });
   const { rows: orders } = await query(
-    'SELECT id, token, pooja_type AS "poojaType", total_amount AS "totalAmount", status, source, created_at AS "createdAt" FROM store_orders WHERE web_customer_id = $1 OR phone = $2 ORDER BY id DESC',
+    `SELECT id, token, pooja_type AS "poojaType", address, items_json,
+            total_amount AS "totalAmount", status, payment_status AS "paymentStatus",
+            payment_mode AS "paymentMode", notes, source, created_at AS "createdAt"
+     FROM store_orders
+     WHERE web_customer_id = $1 OR phone = $2
+     ORDER BY id DESC`,
     [customer.id, customer.phone]
   );
-  res.json({ customer, orders });
+  res.json({
+    customer,
+    orders: orders.map((o) => {
+      let items = [];
+      try { items = JSON.parse(o.items_json || '[]'); } catch {}
+      return { ...o, items };
+    }),
+  });
 }));
 
 router.get('/api/web/catalog', asyncHandler(async (_req, res) => {
