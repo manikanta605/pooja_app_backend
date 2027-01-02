@@ -69,15 +69,24 @@ function enrichItemsWithPrice(items, priceIndex) {
 
 async function loadSharePayload(token) {
   const { priceIndex } = await loadCatalogWithPrices();
+  const bookingIdMatch = String(token || '').match(/^booking-(\d+)$/);
   const { rows: bRows } = await query(
-    `SELECT b.id, b.user_id, b.type, b.date, b.time, b.addr, b.items_json,
-            c.name AS customer_name, c.phone AS customer_phone,
-            u.name AS priest_name
-     FROM bookings b
-     LEFT JOIN customers c ON c.id = b.cid
-     LEFT JOIN users u ON u.id = b.user_id
-     WHERE b.share_token = $1`,
-    [token]
+    bookingIdMatch
+      ? `SELECT b.id, b.user_id, b.type, b.date, b.time, b.addr, b.items_json,
+                c.name AS customer_name, c.phone AS customer_phone,
+                u.name AS priest_name
+         FROM bookings b
+         LEFT JOIN customers c ON c.id = b.cid
+         LEFT JOIN users u ON u.id = b.user_id
+         WHERE b.id = $1`
+      : `SELECT b.id, b.user_id, b.type, b.date, b.time, b.addr, b.items_json,
+                c.name AS customer_name, c.phone AS customer_phone,
+                u.name AS priest_name
+         FROM bookings b
+         LEFT JOIN customers c ON c.id = b.cid
+         LEFT JOIN users u ON u.id = b.user_id
+         WHERE b.share_token = $1`,
+    [bookingIdMatch ? Number(bookingIdMatch[1]) : token]
   );
   const b = bRows[0];
 
@@ -397,6 +406,28 @@ function buildMissingWhatsAppUrl(phone, customerName, poojaType, missingItems, o
   return `https://wa.me/${waPhone}?text=${encodeURIComponent(msg)}`;
 }
 
+async function creditPriestStoreCommission(orderId, userId, totalAmount, customerName, poojaType) {
+  const uid = Number(userId);
+  const total = Number(totalAmount);
+  if (!uid || total <= 0) return 0;
+  const commission = Math.round(total * 0.10);
+  if (commission <= 0) return 0;
+
+  const marker = `Store Order #${orderId}`;
+  const { rows: existing } = await query(
+    `SELECT id FROM wallet_transactions WHERE user_id = $1 AND type = 'store_commission' AND note LIKE $2 LIMIT 1`,
+    [uid, `${marker}%`]
+  );
+  if (existing.length > 0) return 0;
+
+  await query('UPDATE users SET wallet_balance = COALESCE(wallet_balance, 0) + $1 WHERE id = $2', [commission, uid]);
+  await query(
+    'INSERT INTO wallet_transactions (user_id, from_user_id, type, amount, note) VALUES ($1, NULL, $2, $3, $4)',
+    [uid, 'store_commission', commission, `${marker} • 10% commission (${customerName} - ${poojaType})`]
+  );
+  return commission;
+}
+
 router.post('/api/public/store/:token/order', asyncHandler(async (req, res) => {
   const tok = String(req.params.token || '').trim();
   const payload = tok === 'direct' ? null : await loadSharePayload(tok);
@@ -456,6 +487,9 @@ router.post('/api/public/store/:token/order', asyncHandler(async (req, res) => {
   );
 
   const orderId = Number(rows[0].id);
+  if (paymentStatus === 'paid' && payload?.userId) {
+    await creditPriestStoreCommission(orderId, payload.userId, totalAmount, customerName, poojaType);
+  }
   const whatsappMissingUrl = buildMissingWhatsAppUrl(phone, customerName, poojaType, missingItems, orderId);
   res.status(201).json({
     ok: true,
@@ -497,8 +531,24 @@ router.patch('/api/web/admin/orders/:id/status', asyncHandler(async (req, res) =
   if (!['pending', 'confirmed', 'packed', 'dispatched', 'delivered', 'cancelled'].includes(status)) {
     return res.status(400).json({ error: 'Invalid status' });
   }
-  const result = await query('UPDATE store_orders SET status = $1 WHERE id = $2', [status, id]);
-  if (!result.rowCount) return res.status(404).json({ error: 'Order not found' });
+  const { rows: updated } = await query(
+    `UPDATE store_orders
+     SET status = $1,
+         payment_status = CASE WHEN $1 = 'delivered' THEN 'paid' ELSE payment_status END
+     WHERE id = $2
+     RETURNING id, user_id, total_amount, customer_name, pooja_type`,
+    [status, id]
+  );
+  if (!updated[0]) return res.status(404).json({ error: 'Order not found' });
+  if (status === 'delivered' && updated[0].user_id) {
+    await creditPriestStoreCommission(
+      updated[0].id,
+      updated[0].user_id,
+      updated[0].total_amount,
+      updated[0].customer_name,
+      updated[0].pooja_type
+    );
+  }
   res.json({ ok: true, id, status });
 }));
 
