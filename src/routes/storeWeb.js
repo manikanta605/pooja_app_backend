@@ -500,6 +500,7 @@ router.post('/api/public/store/:token/order', asyncHandler(async (req, res) => {
   );
 
   const orderId = Number(rows[0].id);
+  await deductInventoryForOrder(items);
   if (paymentStatus === 'paid' && payload?.userId) {
     await creditPriestStoreCommission(orderId, payload.userId, totalAmount, customerName, poojaType);
   }
@@ -519,15 +520,17 @@ router.post('/api/public/store/:token/order', asyncHandler(async (req, res) => {
 /* Admin Store Orders Management */
 router.get('/api/web/admin/orders', asyncHandler(async (_req, res) => {
   const { rows } = await query(
-    `SELECT id, token, customer_name AS "customerName", phone, address, pooja_type AS "poojaType",
-            items_json, missing_items_json, total_amount AS "totalAmount", source, notes,
-            status, payment_status AS "paymentStatus", payment_mode AS "paymentMode", payment_id AS "paymentId",
-            delivery_lat AS "deliveryLat", delivery_lng AS "deliveryLng",
-            assigned_driver AS "assignedDriver", delivery_notes AS "deliveryNotes", delivered_at AS "deliveredAt",
-            created_at AS "createdAt"
-     FROM store_orders
-     ORDER BY id DESC
-     LIMIT 100`
+    `SELECT so.id, so.token, so.customer_name AS "customerName", so.phone, so.address, so.pooja_type AS "poojaType",
+            so.items_json, so.missing_items_json, so.total_amount AS "totalAmount", so.source, so.notes,
+            so.status, so.payment_status AS "paymentStatus", so.payment_mode AS "paymentMode", so.payment_id AS "paymentId",
+            so.delivery_lat AS "deliveryLat", so.delivery_lng AS "deliveryLng",
+            so.assigned_driver AS "assignedDriver", so.delivery_notes AS "deliveryNotes", so.delivered_at AS "deliveredAt",
+            so.user_id AS "userId", u.name AS "priestName", u.phone AS "priestPhone",
+            so.created_at AS "createdAt"
+     FROM store_orders so
+     LEFT JOIN users u ON u.id = so.user_id
+     ORDER BY so.id DESC
+     LIMIT 150`
   );
   res.json(
     rows.map((r) => {
@@ -723,6 +726,248 @@ router.post('/api/store-manager/staff', asyncHandler(async (req, res) => {
     [name, phone, role, pin, Date.now()]
   );
   res.status(201).json({ ok: true, staff: rows[0] });
+}));
+
+function parseQtyBase(qtyStr) {
+  const s = String(qtyStr || '').trim().toLowerCase();
+  const numMatch = s.match(/(\d+(?:\.\d+)?)/);
+  const num = numMatch ? Number(numMatch[1]) : 1;
+  if (/kg|l\b|lt|ltr/.test(s)) return { unitType: s.includes('kg') ? 'kg' : 'l', weightGrams: Math.round(num * 1000) };
+  if (/ml/.test(s)) return { unitType: 'ml', weightGrams: Math.round(num) };
+  if (/g\b|gm|gram/.test(s)) return { unitType: 'g', weightGrams: Math.round(num) };
+  if (/box/.test(s)) return { unitType: 'box', weightGrams: Math.round(num) };
+  if (/pack|pkt|packet/.test(s)) return { unitType: 'packet', weightGrams: Math.round(num) };
+  return { unitType: 'pc', weightGrams: Math.round(num) };
+}
+
+async function ensureInventorySeeded() {
+  const { rows: cntRows } = await query('SELECT COUNT(*)::int AS cnt FROM store_inventory');
+  if ((cntRows[0]?.cnt || 0) > 0) return;
+
+  const { rows: items } = await query('SELECT item, te, qty, price, mrp, discount_price, image_data FROM pooja_catalog_items ORDER BY id');
+  const seen = new Map();
+  for (const it of items) {
+    const key = String(it.item || '').trim().toLowerCase();
+    if (!key) continue;
+    const { unitType, weightGrams } = parseQtyBase(it.qty);
+    const price = Number(it.discount_price) > 0 ? Number(it.discount_price) : (Number(it.price) || 40);
+    const mrp = Number(it.mrp) > 0 ? Number(it.mrp) : Math.round(price * 1.2);
+    if (!seen.has(key)) {
+      const variants = [];
+      if (unitType === 'g' && /turmeric|kumkum|camphor|sandal|agarbatti|ghee|oil|rice|jaggery|vibhuti/i.test(key)) {
+        const basePer50 = Math.max(15, Math.round((price / Math.max(50, weightGrams)) * 50));
+        variants.push(
+          { label: '50 g', unitType: 'g', weightGrams: 50, stockCount: 20, mrp: Math.round(basePer50 * 1.25), discountPrice: basePer50 },
+          { label: '100 g', unitType: 'g', weightGrams: 100, stockCount: 25, mrp: Math.round(basePer50 * 2.2), discountPrice: Math.round(basePer50 * 1.85) },
+          { label: '250 g', unitType: 'g', weightGrams: 250, stockCount: 15, mrp: Math.round(basePer50 * 5.2), discountPrice: Math.round(basePer50 * 4.3) }
+        );
+      } else {
+        variants.push({ label: it.qty || '1 pc', unitType, weightGrams, stockCount: 25, mrp, discountPrice: price });
+      }
+      seen.set(key, {
+        name: it.item.trim(),
+        te: it.te || it.item.trim(),
+        category: /turmeric|kumkum|sandal|vibhuti|ghee|oil/i.test(key) ? 'Powders & Oils' : /agarbatti|camphor|wick/i.test(key) ? 'Incense & Diyas' : 'Pooja Samagri',
+        imageData: it.image_data || '',
+        variants,
+      });
+    }
+  }
+  const now = Date.now();
+  for (const inv of seen.values()) {
+    await query(
+      `INSERT INTO store_inventory (name, te, category, image_data, variants_json, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (name) DO NOTHING`,
+      [inv.name, inv.te, inv.category, inv.imageData, JSON.stringify(inv.variants), now]
+    );
+  }
+}
+
+function resolveVariantWithFallback(variants, requestedQty) {
+  const list = Array.isArray(variants) ? variants : [];
+  if (!list.length) return { variant: null, upgraded: false, note: '' };
+  const req = parseQtyBase(requestedQty);
+  const reqStr = String(requestedQty || '').trim().toLowerCase();
+
+  // Exact match by label or weight
+  let exactIdx = list.findIndex((v) => String(v.label || '').trim().toLowerCase() === reqStr);
+  if (exactIdx === -1) {
+    exactIdx = list.findIndex((v) => v.unitType === req.unitType && Number(v.weightGrams) === req.weightGrams);
+  }
+  if (exactIdx !== -1 && Number(list[exactIdx].stockCount) > 0) {
+    return { variant: list[exactIdx], upgraded: false, note: '' };
+  }
+
+  // Fallback: smallest available larger variant (e.g. 50g out of stock -> 100g)
+  const sortedAvail = [...list]
+    .filter((v) => Number(v.stockCount) > 0)
+    .sort((a, b) => Number(a.weightGrams || 0) - Number(b.weightGrams || 0));
+
+  const larger = sortedAvail.find((v) => Number(v.weightGrams || 0) >= req.weightGrams) || sortedAvail[0];
+  if (larger) {
+    const requestedLabel = exactIdx !== -1 ? list[exactIdx].label : (requestedQty || 'Requested pack');
+    return {
+      variant: larger,
+      upgraded: true,
+      note: `${requestedLabel} out of stock → auto-switched to ${larger.label}`,
+    };
+  }
+  return { variant: exactIdx !== -1 ? list[exactIdx] : list[0], upgraded: false, note: 'Out of stock' };
+}
+
+async function deductInventoryForOrder(orderItems) {
+  try {
+    await ensureInventorySeeded();
+    const { rows: invRows } = await query('SELECT id, name, variants_json FROM store_inventory');
+    const byName = new Map(invRows.map((r) => [String(r.name || '').trim().toLowerCase(), r]));
+    for (const it of orderItems || []) {
+      const nameKey = String(it.item || it.n || '').trim().toLowerCase();
+      const inv = byName.get(nameKey);
+      if (!inv) continue;
+      let variants = [];
+      try { variants = JSON.parse(inv.variants_json || '[]'); } catch {}
+      const resolved = resolveVariantWithFallback(variants, it.qty || it.v || '');
+      if (resolved.variant && Number(resolved.variant.stockCount) > 0) {
+        const count = Math.max(1, Number(it.q || 1));
+        resolved.variant.stockCount = Math.max(0, Number(resolved.variant.stockCount) - count);
+        await query('UPDATE store_inventory SET variants_json = $1, updated_at = $2 WHERE id = $3', [
+          JSON.stringify(variants),
+          Date.now(),
+          inv.id,
+        ]);
+      }
+    }
+  } catch {
+    // Non-blocking inventory deduction
+  }
+}
+
+router.get('/api/store-manager/payments', asyncHandler(async (req, res) => {
+  const dateParam = String(req.query?.date || 'today').trim();
+  const { rows } = await query(
+    `SELECT so.id, so.customer_name AS "customerName", so.phone, so.pooja_type AS "poojaType",
+            so.total_amount AS "totalAmount", so.status, so.payment_status AS "paymentStatus",
+            so.payment_mode AS "paymentMode", so.payment_id AS "paymentId",
+            so.user_id AS "userId", u.name AS "priestName", u.phone AS "priestPhone",
+            so.created_at AS "createdAt"
+     FROM store_orders so
+     LEFT JOIN users u ON u.id = so.user_id
+     ORDER BY so.id DESC
+     LIMIT 300`
+  );
+
+  const targetDateStr =
+    dateParam === 'all'
+      ? ''
+      : dateParam === 'today'
+        ? new Date().toISOString().slice(0, 10)
+        : dateParam;
+
+  const filtered = targetDateStr
+    ? rows.filter((r) => {
+        const d = new Date(r.createdAt);
+        if (Number.isNaN(d.getTime())) return false;
+        const localIso = new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+        return localIso === targetDateStr;
+      })
+    : rows;
+
+  const activeRows = filtered.filter((r) => r.status !== 'cancelled');
+  const totalPaid = activeRows.filter((r) => r.paymentStatus === 'paid').reduce((s, r) => s + Number(r.totalAmount || 0), 0);
+  const codPending = activeRows.filter((r) => r.paymentStatus !== 'paid').reduce((s, r) => s + Number(r.totalAmount || 0), 0);
+  const priestCommission = activeRows
+    .filter((r) => r.paymentStatus === 'paid' && r.userId)
+    .reduce((s, r) => s + Math.round(Number(r.totalAmount || 0) * 0.10), 0);
+
+  res.json({
+    date: targetDateStr || 'all',
+    summary: {
+      totalOrders: activeRows.length,
+      totalPaid,
+      codPending,
+      priestCommission,
+    },
+    payments: filtered,
+  });
+}));
+
+router.get('/api/store-manager/inventory', asyncHandler(async (_req, res) => {
+  await ensureInventorySeeded();
+  const { rows } = await query('SELECT id, name, te, category, image_data AS "imageData", variants_json, updated_at AS "updatedAt" FROM store_inventory ORDER BY name');
+  res.json(
+    rows.map((r) => {
+      let variants = [];
+      try { variants = JSON.parse(r.variants_json || '[]'); } catch {}
+      return { ...r, variants };
+    })
+  );
+}));
+
+router.post('/api/store-manager/inventory', asyncHandler(async (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  const te = String(req.body?.te || name).trim();
+  const category = String(req.body?.category || 'Pooja Samagri').trim();
+  const imageData = String(req.body?.imageData || '');
+  const variants = Array.isArray(req.body?.variants) ? req.body.variants : [];
+  if (!name || !variants.length) return res.status(400).json({ error: 'Item name and at least 1 pack variant required' });
+  const { rows } = await query(
+    `INSERT INTO store_inventory (name, te, category, image_data, variants_json, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (name) DO UPDATE SET te = EXCLUDED.te, category = EXCLUDED.category, image_data = EXCLUDED.image_data, variants_json = EXCLUDED.variants_json, updated_at = EXCLUDED.updated_at
+     RETURNING id`,
+    [name, te, category, imageData, JSON.stringify(variants), Date.now()]
+  );
+  res.status(201).json({ ok: true, id: rows[0].id });
+}));
+
+router.put('/api/store-manager/inventory/:id', asyncHandler(async (req, res) => {
+  const id = Number(req.params.id);
+  const name = String(req.body?.name || '').trim();
+  const te = String(req.body?.te || name).trim();
+  const category = String(req.body?.category || 'Pooja Samagri').trim();
+  const imageData = String(req.body?.imageData || '');
+  const variants = Array.isArray(req.body?.variants) ? req.body.variants : [];
+  if (!name || !variants.length) return res.status(400).json({ error: 'Item name and at least 1 pack variant required' });
+  const r = await query(
+    'UPDATE store_inventory SET name = $1, te = $2, category = $3, image_data = $4, variants_json = $5, updated_at = $6 WHERE id = $7',
+    [name, te, category, imageData, JSON.stringify(variants), Date.now(), id]
+  );
+  if (!r.rowCount) return res.status(404).json({ error: 'Inventory item not found' });
+  res.json({ ok: true, id });
+}));
+
+router.get('/api/store-manager/resolve-kit/:poojaId', asyncHandler(async (req, res) => {
+  await ensureInventorySeeded();
+  const poojaId = String(req.params.poojaId || '').trim();
+  const { rows: kitItems } = await query('SELECT id, item, te, qty, price FROM pooja_catalog_items WHERE pooja_id = $1 ORDER BY id', [poojaId]);
+  const { rows: invRows } = await query('SELECT id, name, te, variants_json FROM store_inventory');
+  const byName = new Map(invRows.map((r) => [String(r.name || '').trim().toLowerCase(), r]));
+
+  let total = 0;
+  const resolved = kitItems.map((it) => {
+    const inv = byName.get(String(it.item || '').trim().toLowerCase());
+    if (!inv) {
+      const p = Number(it.price) || 40;
+      total += p;
+      return { item: it.item, te: it.te, requestedQty: it.qty, resolvedQty: it.qty, price: p, stockCount: null, upgraded: false, note: '' };
+    }
+    let variants = [];
+    try { variants = JSON.parse(inv.variants_json || '[]'); } catch {}
+    const resVar = resolveVariantWithFallback(variants, it.qty);
+    const price = Number(resVar.variant?.discountPrice || resVar.variant?.price || it.price || 40);
+    total += price;
+    return {
+      item: it.item,
+      te: it.te,
+      requestedQty: it.qty,
+      resolvedQty: resVar.variant?.label || it.qty,
+      price,
+      stockCount: resVar.variant ? Number(resVar.variant.stockCount) : 0,
+      upgraded: resVar.upgraded,
+      note: resVar.note,
+    };
+  });
+  res.json({ poojaId, total, items: resolved });
 }));
 
 async function renderWebsiteHtml(sharedPayload) {

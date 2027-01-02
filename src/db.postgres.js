@@ -85,6 +85,17 @@ async function initPostgresSchema() {
       created_at BIGINT NOT NULL DEFAULT 0
     )
   `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS store_inventory (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      te TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'Samagri',
+      image_data TEXT NOT NULL DEFAULT '',
+      variants_json TEXT NOT NULL DEFAULT '[]',
+      updated_at BIGINT NOT NULL DEFAULT 0
+    )
+  `);
 
   const { rows } = await pool.query('SELECT COUNT(*)::int AS cnt FROM pooja_catalog');
   if ((rows[0]?.cnt || 0) === 0) {
