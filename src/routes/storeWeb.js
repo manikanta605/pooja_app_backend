@@ -303,6 +303,72 @@ router.get('/api/public/store/:token', asyncHandler(async (req, res) => {
   res.json(pub);
 }));
 
+router.get('/api/public/customer-poojas', asyncHandler(async (req, res) => {
+  const phone = String(req.query?.phone || '').replace(/\D/g, '').slice(-10);
+  if (!/^[6-9]\d{9}$/.test(phone)) {
+    return res.status(400).json({ error: 'Enter a valid 10-digit mobile number' });
+  }
+
+  const { priceIndex } = await loadCatalogWithPrices();
+  const { rows: bRows } = await query(
+    `SELECT b.id, b.type, b.date, b.time, b.addr, b.items_json, b.share_token,
+            c.name AS customer_name, c.phone AS customer_phone, c.addr AS customer_addr,
+            u.name AS priest_name
+     FROM bookings b
+     INNER JOIN customers c ON c.id = b.cid
+     LEFT JOIN users u ON u.id = b.user_id
+     WHERE RIGHT(REGEXP_REPLACE(COALESCE(c.phone, ''), '\D', '', 'g'), 10) = $1
+     ORDER BY b.id DESC
+     LIMIT 20`,
+    [phone]
+  );
+
+  const { rows: webRows } = await query(
+    'SELECT name, phone, email, address FROM web_customers WHERE phone = $1 LIMIT 1',
+    [phone]
+  );
+  const webCust = webRows[0] || null;
+
+  const bookings = [];
+  for (const b of bRows) {
+    let items = [];
+    try { items = JSON.parse(b.items_json || '[]'); } catch {}
+    let existingOrder = null;
+    if (b.share_token) {
+      const { rows: oRows } = await query(
+        'SELECT id, status, total_amount AS "totalAmount", created_at AS "createdAt" FROM store_orders WHERE token = $1 ORDER BY id DESC LIMIT 1',
+        [b.share_token]
+      );
+      existingOrder = oRows[0] || null;
+    }
+    bookings.push({
+      token: b.share_token || `booking-${b.id}`,
+      bookingId: b.id,
+      poojaType: b.type,
+      date: b.date,
+      time: b.time,
+      addr: b.addr || b.customer_addr || webCust?.address || '',
+      customerName: b.customer_name || webCust?.name || '',
+      customerPhone: phone,
+      priestName: b.priest_name || 'PujaDiary',
+      items: enrichItemsWithPrice(items, priceIndex),
+      existingOrder,
+    });
+  }
+
+  res.json({
+    ok: true,
+    found: bookings.length > 0,
+    customer: {
+      name: bookings[0]?.customerName || webCust?.name || '',
+      phone,
+      email: webCust?.email || '',
+      address: bookings[0]?.addr || webCust?.address || '',
+    },
+    bookings,
+  });
+}));
+
 function buildMissingWhatsAppUrl(phone, customerName, poojaType, missingItems, orderId) {
   const digits = String(phone || '').replace(/\D/g, '');
   const waPhone = digits.length === 10 ? `91${digits}` : digits;
