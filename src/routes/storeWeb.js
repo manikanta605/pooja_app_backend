@@ -183,13 +183,27 @@ router.post('/api/web/verify-otp', asyncHandler(async (req, res) => {
   );
   let customer = custRows[0];
   if (!customer) {
-    if (name.length < 2) {
+    let resolvedName = name;
+    let resolvedAddr = address;
+    if (resolvedName.length < 2) {
+      const { rows: priestCustRows } = await query(
+        `SELECT name, addr FROM customers
+         WHERE RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = $1
+         ORDER BY id DESC LIMIT 1`,
+        [phone]
+      );
+      if (priestCustRows[0]?.name) {
+        resolvedName = priestCustRows[0].name;
+        if (!resolvedAddr && priestCustRows[0].addr) resolvedAddr = priestCustRows[0].addr;
+      }
+    }
+    if (resolvedName.length < 2) {
       return res.json({ ok: true, needsRegistration: true });
     }
     const hash = await bcrypt.hash(crypto.randomBytes(12).toString('hex'), 10);
     const { rows: ins } = await query(
       'INSERT INTO web_customers (name, phone, email, password_hash, address, source) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, name, phone, email, address, source, created_at',
-      [name, phone, '', hash, address, source]
+      [resolvedName, phone, '', hash, resolvedAddr, source]
     );
     customer = ins[0];
   } else if (address && !customer.address) {
@@ -409,6 +423,9 @@ router.post('/api/public/store/:token/order', asyncHandler(async (req, res) => {
   }
   if (!items.length) {
     return res.status(400).json({ error: 'Please keep at least one available item for delivery.' });
+  }
+  if (webCust && address && !webCust.address) {
+    await query('UPDATE web_customers SET address = $1 WHERE id = $2', [address, webCust.id]);
   }
 
   const orderToken = tok === 'direct' ? crypto.randomBytes(6).toString('hex') : tok;
